@@ -9,5 +9,13 @@
     "eco_mode": true,
     "ai_daily_cap_setting": 13,
     "mobile_mode": false,
-    "study_schedule": []
+    "study_schedule": [
+        {
+            "id": "cf0c7d9b",
+            "name": "",
+            "day": 0,
+            "skill": "Reading",
+            "minutes": 15
+        }
+    ]
 }
