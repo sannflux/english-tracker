@@ -1,7 +1,6 @@
-streamlit
-pandas
-PyGithub
-plotly
+streamlit>=1.55
+pandas>=2.2
 numpy
-google-generativeai
-matplotlib
+plotly
+PyGithub>=2.1
+google-genai>=1.0
