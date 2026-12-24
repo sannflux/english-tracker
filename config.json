@@ -16,13 +16,6 @@
             "day": 4,
             "skill": "Speaking",
             "minutes": 10
-        },
-        {
-            "id": "45dadb18",
-            "name": "",
-            "day": 5,
-            "skill": "Reading",
-            "minutes": 20
         }
     ]
 }
