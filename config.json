@@ -30,13 +30,6 @@
             "day": 5,
             "skill": "Writing",
             "minutes": 5
-        },
-        {
-            "id": "d177b33f",
-            "name": "",
-            "day": 5,
-            "skill": "Vocabulary",
-            "minutes": 5
         }
     ]
 }
