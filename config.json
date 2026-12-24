@@ -11,13 +11,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "fcc77527",
-            "name": "",
-            "day": 1,
-            "skill": "Shadowing",
-            "minutes": 5
-        },
-        {
             "id": "fbf5bb6c",
             "name": "",
             "day": 2,
