@@ -9,13 +9,5 @@
     "eco_mode": true,
     "ai_daily_cap_setting": 13,
     "mobile_mode": false,
-    "study_schedule": [
-        {
-            "id": "28cbbeec",
-            "name": "",
-            "day": 4,
-            "skill": "Speaking",
-            "minutes": 10
-        }
-    ]
+    "study_schedule": []
 }
