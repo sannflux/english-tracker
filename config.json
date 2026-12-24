@@ -11,13 +11,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "a991d25d",
-            "name": "",
-            "day": 3,
-            "skill": "Listening",
-            "minutes": 20
-        },
-        {
             "id": "0bcbb3aa",
             "name": "",
             "day": 4,
