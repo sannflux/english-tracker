@@ -23,13 +23,6 @@
             "day": 5,
             "skill": "Reading",
             "minutes": 20
-        },
-        {
-            "id": "0d9b579d",
-            "name": "",
-            "day": 5,
-            "skill": "Writing",
-            "minutes": 5
         }
     ]
 }
