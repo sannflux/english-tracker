@@ -1,12 +1,13 @@
 import streamlit as st
 import pandas as pd
-from github import Github
+from github import Github, Auth, GithubException, UnknownObjectException
 from datetime import datetime, timedelta, timezone, date
 import io
 import plotly.express as px
 import plotly.graph_objects as go
 import numpy as np
-import google.generativeai as genai
+from google import genai
+from google.genai import types as genai_types
 import json
 import os
 import re
@@ -14,6 +15,8 @@ import base64
 import time
 import hashlib
 import uuid
+import html
+from collections import defaultdict
 
 # ═══════════════════════════════════════════════════════════════
 # 🌏 TIMEZONE — WIB (UTC+7)
@@ -34,7 +37,11 @@ _APP_T0 = time.perf_counter()
 def perf_log(label: str, t0: float) -> float:
     elapsed_ms = (time.perf_counter() - t0) * 1000
     if st.session_state.get("debug_perf", False):
-        st.sidebar.caption(f"⏱ {label}: {elapsed_ms:.1f}ms")
+        print(f"[perf] {label}: {elapsed_ms:.1f}ms")
+        try:
+            st.sidebar.caption(f"⏱ {label}: {elapsed_ms:.1f}ms")
+        except Exception:
+            pass  # fragments/dialogs may not write to the sidebar
     return elapsed_ms
 
 # ═══════════════════════════════════════════════════════════════
@@ -46,6 +53,34 @@ CRED_FILE       = "credentials.json"
 AI_MIN_INTERVAL = 12
 AI_DAILY_CAP    = 18
 SCHEMA_VERSION  = "v1"
+DATA_FILE       = "data.csv"
+# Tried in order; the next one is used if a model is not available to your API key.
+GEMINI_MODELS   = ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite")
+MIN_PLAN, MAX_PLAN = 5, 300   # minutes per scheduled session
+
+THEMES = {
+    "Emerald City":  "#00CC96",
+    "Ocean Deep":    "#0099FF",
+    "Sunset Orange": "#FF5733",
+    "Royal Purple":  "#8E44AD",
+}
+
+# config.json key → session_state key
+CONFIG_MAP = {
+    "weekly_goal":            "weekly_goal",
+    "daily_goal_mins":        "daily_goal_mins",
+    "theme":                  "theme_selector",
+    "ask_ai_auto":            "ask_ai_auto",
+    "light_mode":             "light_mode",
+    "milestone_reward":       "milestone_reward",
+    "milestone_claimed_date": "milestone_claimed_date",
+    "last_monthly_review":    "last_monthly_review",
+    "custom_skills":          "custom_skills",
+    "eco_mode":               "eco_mode",
+    "ai_daily_cap_setting":   "ai_daily_cap_setting",
+    "mobile_mode":            "mobile_mode",
+    "study_schedule":         "study_schedule",
+}
 
 SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
@@ -57,6 +92,9 @@ SKILL_EMOJI = {
     "Grammar":    "📝",
     "Vocabulary": "💬",
 }
+
+def chart_font_color() -> str:
+    return "#0d0d0d" if st.session_state.get("light_mode") else "white"
 
 def add_emoji(skill: str) -> str:
     return f"{SKILL_EMOJI.get(skill, '📚')} {skill}"
@@ -71,7 +109,7 @@ ACHIEVEMENTS = [
     {"id": "streak_30",     "emoji": "🏆", "title": "Monthly Master", "desc": "30-day streak",                "check": lambda h, s, sk: s >= 30},
     {"id": "polymath",      "emoji": "🎓", "title": "Polymath",       "desc": "Study 4+ different skills",    "check": lambda h, s, sk: sk >= 4},
     {"id": "level_5",       "emoji": "🚀", "title": "Level 5",        "desc": "Reach Level 5 (200h total)",   "check": lambda h, s, sk: h >= 200},
-    {"id": "dedicated",     "emoji": "🦉", "title": "Dedicated",      "desc": "Study 500+ total minutes",     "check": lambda h, s, sk: h >= 8.34},
+    {"id": "dedicated",     "emoji": "🦉", "title": "Dedicated",      "desc": "Study 500+ total minutes",     "check": lambda h, s, sk: h >= 500 / 60},
 ]
 
 # ═══════════════════════════════════════════════════════════════
@@ -83,8 +121,8 @@ def load_credentials():
         if "GITHUB_TOKEN" in st.secrets:
             return {
                 "saved_token": st.secrets["GITHUB_TOKEN"],
-                "saved_repo":  st.secrets["GITHUB_REPO"],
-                "gemini_key":  st.secrets["GEMINI_API_KEY"],
+                "saved_repo":  st.secrets.get("GITHUB_REPO", ""),
+                "gemini_key":  st.secrets.get("GEMINI_API_KEY", ""),
             }, True
     except Exception:
         pass
@@ -263,21 +301,26 @@ _DEFAULTS = {
     "ai_calls_today": 0, "ai_call_date": "",
     "ai_history": [], "last_diet_hash": "", "last_diet_snapshot": {},
     "ai_target_skill": "All Skills", "last_monthly_review": "",
-    "cached_all_skills": None, "cached_diet": None, "cached_this_week": None,
     "debug_perf": False, "accent_color": "#00CC96",
     "custom_skills": [],
     "eco_mode": False, "ai_daily_cap_setting": AI_DAILY_CAP,
-    "mobile_mode": False, "prev_achievements": [],
+    "mobile_mode": False, "prev_achievements": None,
+    "loaded_source": None, "config_loaded": False, "load_error": "",
+    "editor_version": 0,
     "study_schedule": [],
     "log_rows": None,
     "ai_chat_history": [],
     "edit_schedule_id": None,
 }
+# Streamlit drops a widget's state when the widget isn't drawn (e.g. the Settings
+# tab in Zen Mode). Re-assigning it keeps the value.
+for k in ("ai_daily_cap_setting", "eco_mode", "mobile_mode"):
+    if k in st.session_state:
+        st.session_state[k] = st.session_state[k]
+
 for k, v in _DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
-
-set_background("background.jpg", light_mode=st.session_state.light_mode)
 
 # ═══════════════════════════════════════════════════════════════
 # DATE NORMALIZATION HELPERS
@@ -302,167 +345,217 @@ def _naive_ts(d) -> pd.Timestamp:
 # ═══════════════════════════════════════════════════════════════
 @st.cache_resource(show_spinner=False)
 def get_gh_client(token):
-    return Github(token)
+    return Github(auth=Auth.Token(token))
 
-def _invalidate_derived_cache():
-    st.session_state.cached_all_skills = None
-    st.session_state.cached_diet       = None
-    st.session_state.cached_this_week  = None
+def _empty_log() -> pd.DataFrame:
+    return pd.DataFrame({
+        "Date":       pd.Series(dtype="datetime64[ns]"),
+        "Skill":      pd.Series(dtype="object"),
+        "Time Spent": pd.Series(dtype="int64"),
+        "Notes":      pd.Series(dtype="object"),
+    })
 
-@st.cache_data(ttl=300, show_spinner="Fetching data...")
-def load_data_from_github(_token, repo_name, file_path, _schema_ver=SCHEMA_VERSION):
-    t0 = time.perf_counter()
+def _normalise_log(df: pd.DataFrame) -> pd.DataFrame:
+    df.columns = df.columns.str.strip()
+    for col, default in (("Date", None), ("Skill", "General"), ("Time Spent", 0), ("Notes", "")):
+        if col not in df.columns:
+            df[col] = default
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce", format="mixed")
+    df["Date"] = _naive_dates(df["Date"]).ffill().bfill()
+    df["Time Spent"] = pd.to_numeric(df["Time Spent"], errors="coerce").fillna(0)
+    # An all-empty column is read as float NaN, which breaks .str and the table editor
+    df["Skill"] = df["Skill"].fillna("General").astype(str)
+    df["Notes"] = df["Notes"].fillna("").astype(str)
+    return df.sort_values("Date", ascending=False).reset_index(drop=True)
+
+def _read_log(repo, file_path):
+    """Read the log from GitHub → (df, sha). sha is None if the file doesn't exist yet."""
     try:
-        g    = get_gh_client(_token)
-        repo = g.get_repo(repo_name)
         cont = repo.get_contents(file_path)
-        df   = pd.read_csv(io.StringIO(cont.decoded_content.decode("utf-8")))
-        df.columns = df.columns.str.strip()
-        if "Date" in df.columns:
-            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-            try:
-                if df["Date"].dt.tz is not None:
-                    df["Date"] = df["Date"].dt.tz_localize(None)
-            except Exception:
-                pass
-            df["Date"] = df["Date"].ffill().bfill()
-        df["Time Spent"] = pd.to_numeric(df["Time Spent"], errors="coerce").fillna(0)
-        if "Notes" not in df.columns: df["Notes"] = ""
-        if "Skill" not in df.columns: df["Skill"] = "General"
-        df = df.sort_values("Date", ascending=False).reset_index(drop=True)
-        perf_log("load_data_from_github", t0)
-        return df, cont.sha, "success"
-    except Exception as e:
-        return None, None, str(e)
+    except UnknownObjectException:
+        return _empty_log(), None
+    text = cont.decoded_content.decode("utf-8-sig")
+    if not text.strip():
+        return _empty_log(), cont.sha
+    return _normalise_log(pd.read_csv(io.StringIO(text))), cont.sha
+
+def _log_to_csv(df: pd.DataFrame) -> str:
+    if pd.api.types.is_datetime64_any_dtype(df["Date"]):
+        df = df.assign(Date=df["Date"].dt.strftime("%Y-%m-%d"))
+    return df.to_csv(index=False)
+
+# Errors are raised (not returned), so a failed load is never cached.
+@st.cache_data(ttl=300, show_spinner="Fetching data...")
+def load_data_from_github(token, repo_name, file_path, schema_ver=SCHEMA_VERSION):
+    t0 = time.perf_counter()
+    repo = get_gh_client(token).get_repo(repo_name)
+    df, sha = _read_log(repo, file_path)
+    perf_log("load_data_from_github", t0)
+    return df, sha
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_config_from_github(_token, repo_name, file_path="config.json"):
+def load_config_from_github(token, repo_name, file_path="config.json"):
+    repo = get_gh_client(token).get_repo(repo_name)
     try:
-        g    = get_gh_client(_token)
-        repo = g.get_repo(repo_name)
         cont = repo.get_contents(file_path)
-        return json.loads(cont.decoded_content.decode("utf-8"))
-    except Exception:
+    except UnknownObjectException:
         return {}
+    return json.loads(cont.decoded_content.decode("utf-8-sig"))
 
 def save_config_to_github(token, repo_name, config_dict, file_path="config.json"):
     try:
-        g           = get_gh_client(token)
-        repo        = g.get_repo(repo_name)
+        repo        = get_gh_client(token).get_repo(repo_name)
         content_str = json.dumps(config_dict, indent=4)
         try:
             cont = repo.get_contents(file_path)
-            repo.update_file(file_path, "Update Settings", content_str, cont.sha)
-        except Exception:
+        except UnknownObjectException:
             repo.create_file(file_path, "Init Settings", content_str)
+        else:
+            repo.update_file(file_path, "Update Settings", content_str, cont.sha)
+        load_config_from_github.clear()   # otherwise a new session reads the old settings
     except Exception as e:
-        st.sidebar.error(f"Config Save Error: {e}")
+        st.toast(f"Config Save Error: {e}", icon="⚠️")
+
+def _current_source() -> tuple:
+    return (st.session_state.saved_repo.strip(), st.session_state.saved_token.strip())
 
 def sync_config_to_github():
-    if st.session_state.saved_token and st.session_state.saved_repo:
-        save_config_to_github(
-            st.session_state.saved_token,
-            st.session_state.saved_repo,
-            {
-                "weekly_goal":          st.session_state.weekly_goal,
-                "daily_goal_mins":      st.session_state.daily_goal_mins,
-                "theme":                st.session_state.theme_selector,
-                "ask_ai_auto":          st.session_state.ask_ai_auto,
-                "light_mode":           st.session_state.light_mode,
-                "milestone_reward":     st.session_state.milestone_reward,
-                "custom_skills":        st.session_state.custom_skills,
-                "eco_mode":             st.session_state.eco_mode,
-                "ai_daily_cap_setting": st.session_state.ai_daily_cap_setting,
-                "mobile_mode":          st.session_state.mobile_mode,
-                "study_schedule":       st.session_state.study_schedule,
-            },
-        )
+    # Never write before the remote config has been read: defaults would erase it.
+    if not st.session_state.config_loaded or st.session_state.loaded_source != _current_source():
+        return
+    repo_name, token = _current_source()
+    save_config_to_github(
+        token, repo_name,
+        {cfg_key: st.session_state[ss_key] for cfg_key, ss_key in CONFIG_MAP.items()},
+    )
 
-def save_to_github(token: str, repo_name: str, file_path: str, df: pd.DataFrame):
+def _write_log(df: pd.DataFrame, sha):
+    repo_name, token = _current_source()
+    repo = get_gh_client(token).get_repo(repo_name)
+    if sha is None:
+        res = repo.create_file(DATA_FILE, "Init Elite Tracker", _log_to_csv(df))
+    else:
+        res = repo.update_file(DATA_FILE, "Sync Elite Tracker", _log_to_csv(df), sha)
+    return res["content"].sha
+
+def _adopt_log(df: pd.DataFrame, sha):
+    st.session_state.df             = df
+    st.session_state.file_sha       = sha
+    st.session_state.editor_version += 1   # discard table edits made against the old rows
+    load_data_from_github.clear()
+
+def append_to_log(new_rows: pd.DataFrame):
+    """
+    Add rows on top of the NEWEST data.csv, so entries saved from another
+    device or tab are never overwritten. Returns None, or an error message.
+    """
     t0 = time.perf_counter()
     try:
-        if pd.api.types.is_datetime64_any_dtype(df["Date"]):
-            df_save = df.assign(Date=df["Date"].dt.strftime("%Y-%m-%d"))
-        else:
-            df_save = df
-        buf = io.StringIO()
-        df_save.to_csv(buf, index=False)
-        content_str = buf.getvalue()
-
-        g    = get_gh_client(token)
-        repo = g.get_repo(repo_name)
-
-        sha = st.session_state.get("file_sha") or repo.get_contents(file_path).sha
-
-        try:
-            res = repo.update_file(
-                path=file_path, message="Sync Elite Tracker",
-                content=content_str, sha=sha,
-            )
-        except Exception:
-            sha = repo.get_contents(file_path).sha
-            st.session_state.file_sha = sha
-            res = repo.update_file(
-                path=file_path, message="Sync Elite Tracker",
-                content=content_str, sha=sha,
-            )
-
-        new_sha = res["content"].sha
-        st.session_state.file_sha = new_sha
-        perf_log("save_to_github", t0)
-        return new_sha
-
-    except Exception as e:
-        st.session_state.file_sha = None
-        st.error(f"❌ GitHub Sync Error: {e}")
+        repo_name, token = _current_source()
+        repo = get_gh_client(token).get_repo(repo_name)
+        for attempt in range(3):
+            latest, sha = _read_log(repo, DATA_FILE)
+            updated = pd.concat([latest, new_rows], ignore_index=True)
+            updated = updated.sort_values("Date", ascending=False).reset_index(drop=True)
+            try:
+                new_sha = _write_log(updated, sha)
+                break
+            except GithubException as e:
+                if e.status not in (409, 422) or attempt == 2:
+                    raise
+                time.sleep(0.5)
+        _adopt_log(updated, new_sha)
+        perf_log("append_to_log", t0)
         return None
+    except Exception as e:
+        return str(e)
+
+def replace_log(df: pd.DataFrame):
+    """Overwrite data.csv (table edits). Refuses if the file changed since it was loaded."""
+    try:
+        new_sha = _write_log(df, st.session_state.file_sha)
+    except GithubException as e:
+        if e.status in (409, 422):
+            return ("data.csv changed on GitHub since this table was loaded. "
+                    "Click 🔄 Refresh Application, then redo your edit.")
+        return str(e)
+    except Exception as e:
+        return str(e)
+    _adopt_log(df, new_sha)
+    return None
 
 # ═══════════════════════════════════════════════════════════════
-# GHOST AUTO-LOAD
+# AUTO-LOAD
 # ═══════════════════════════════════════════════════════════════
-if (
-    st.session_state.df is None
-    and st.session_state.saved_token
-    and st.session_state.saved_repo
-):
-    _df, _sha, _status = load_data_from_github(
-        st.session_state.saved_token,
-        st.session_state.saved_repo,
-        "data.csv",
-    )
-    _remote_cfg = load_config_from_github(
-        st.session_state.saved_token,
-        st.session_state.saved_repo,
-    )
-    if _status == "success":
-        st.session_state.df       = _df
-        st.session_state.file_sha = _sha
-        _invalidate_derived_cache()
-        _cfg_map = {
-            "weekly_goal":          "weekly_goal",
-            "daily_goal_mins":      "daily_goal_mins",
-            "theme":                "theme_selector",
-            "ask_ai_auto":          "ask_ai_auto",
-            "light_mode":           "light_mode",
-            "milestone_reward":     "milestone_reward",
-            "custom_skills":        "custom_skills",
-            "eco_mode":             "eco_mode",
-            "ai_daily_cap_setting": "ai_daily_cap_setting",
-            "mobile_mode":          "mobile_mode",
-            "study_schedule":       "study_schedule",
-        }
-        for cfg_key, ss_key in _cfg_map.items():
-            if cfg_key in _remote_cfg:
-                st.session_state[ss_key] = _remote_cfg[cfg_key]
+def _clean_schedule(items) -> list:
+    """Make hand-edited or older config.json entries safe to use."""
+    clean = []
+    for item in items or []:
+        try:
+            clean.append({
+                **item,
+                "id":      str(item.get("id") or uuid.uuid4().hex[:8]),
+                "day":     int(item.get("day", 0)) % 7,
+                "skill":   str(item.get("skill") or "Listening"),
+                "minutes": max(1, min(600, int(item.get("minutes", 30)))),
+            })
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return clean
+
+def _apply_remote_config(cfg: dict):
+    for cfg_key, ss_key in CONFIG_MAP.items():
+        st.session_state[ss_key] = cfg.get(cfg_key, _DEFAULTS[ss_key])
+    ss = st.session_state
+    ss.weekly_goal          = max(1,  min(40,  int(ss.weekly_goal)))
+    ss.daily_goal_mins      = max(10, min(300, int(ss.daily_goal_mins)))
+    ss.ai_daily_cap_setting = max(1,  min(AI_DAILY_CAP, int(ss.ai_daily_cap_setting)))
+    if ss.theme_selector not in THEMES:
+        ss.theme_selector = "Emerald City"
+    ss.study_schedule = _clean_schedule(ss.study_schedule)
+    ss.pop("reward_input", None)
+
+# A different repo/token means the data in memory belongs to someone else
+if st.session_state.loaded_source not in (None, _current_source()):
+    st.session_state.update(df=None, file_sha=None, loaded_source=None,
+                            config_loaded=False, prev_level=0, prev_achievements=None)
+
+if st.session_state.df is None and all(_current_source()):
+    _repo_name, _token = _current_source()
+    try:
+        _df, _sha = load_data_from_github(_token, _repo_name, DATA_FILE)
+    except Exception as e:
+        st.session_state.load_error = str(e)
+    else:
+        st.session_state.update(df=_df, file_sha=_sha, load_error="",
+                                loaded_source=_current_source())
+        st.session_state.editor_version += 1
+        try:
+            _apply_remote_config(load_config_from_github(_token, _repo_name))
+            st.session_state.config_loaded = True
+        except Exception as e:
+            st.session_state.config_loaded = False
+            st.session_state.load_error = f"config.json: {e}"
+
+# Streamlit's own theme must follow the Light Mode toggle. Otherwise buttons,
+# dialogs and menus follow the device theme and can become white-on-white.
+# (st._config is internal API; the theme is shared by all sessions of this server.)
+_base = "light" if st.session_state.light_mode else "dark"
+if st._config.get_option("theme.base") != _base:
+    st._config.set_option("theme.base", _base)
+    st.rerun()
+
+# After the config load, so a saved Light Mode applies on the very first run
+set_background("background.jpg", light_mode=st.session_state.light_mode)
 
 # ═══════════════════════════════════════════════════════════════
 # STREAK (vectorized)
 # ═══════════════════════════════════════════════════════════════
 def _compute_streak_vectorized(date_series: pd.Series) -> int:
-    dates = _naive_dates(date_series).dt.date.dropna().unique()
-    if len(dates) == 0:
+    today = today_wib()
+    dates = [d for d in _naive_dates(date_series).dropna().dt.date.unique() if d <= today]
+    if not dates:
         return 0
-    today        = today_wib()
     dates_sorted = sorted(dates, reverse=True)
     if dates_sorted[0] not in (today, today - timedelta(days=1)):
         return 0
@@ -474,7 +567,7 @@ def _compute_streak_vectorized(date_series: pd.Series) -> int:
 # ═══════════════════════════════════════════════════════════════
 # DASHBOARD STATS
 # ═══════════════════════════════════════════════════════════════
-@st.cache_data(show_spinner=False)
+# Not cached: the streak depends on today's date, not only on the data
 def get_dashboard_stats(df: pd.DataFrame):
     t0 = time.perf_counter()
     if df is None or df.empty:
@@ -487,17 +580,9 @@ def get_dashboard_stats(df: pd.DataFrame):
     return total_hrs, level, xp, streak
 
 # ═══════════════════════════════════════════════════════════════
-# DERIVED STATE CACHE
+# DERIVED STATE
 # ═══════════════════════════════════════════════════════════════
-def get_or_compute_derived(df: pd.DataFrame):
-    if st.session_state.cached_all_skills is not None:
-        return (
-            st.session_state.cached_all_skills,
-            st.session_state.cached_diet,
-            st.session_state.cached_this_week,
-        )
-    t0 = time.perf_counter()
-
+def compute_derived(df: pd.DataFrame):
     base_skills = ["Listening", "Speaking", "Reading", "Writing", "Grammar", "Vocabulary"]
     extra       = pd.unique(df["Skill"].dropna().values).tolist()
     custom      = st.session_state.get("custom_skills", [])
@@ -505,23 +590,25 @@ def get_or_compute_derived(df: pd.DataFrame):
 
     diet = df.groupby("Skill")["Time Spent"].sum()
 
-    _today     = today_wib()
-    week_start = _naive_ts(_today - timedelta(days=_today.weekday()))
+    today      = today_wib()
+    week_start = _naive_ts(today - timedelta(days=today.weekday()))
     dates_col  = _naive_dates(df["Date"])
-    this_week  = float(df.loc[dates_col >= week_start, "Time Spent"].sum()) / 60
-
-    st.session_state.cached_all_skills = all_skills
-    st.session_state.cached_diet       = diet
-    st.session_state.cached_this_week  = this_week
-    perf_log("get_or_compute_derived", t0)
+    in_week    = (dates_col >= week_start) & (dates_col <= _naive_ts(today))
+    this_week  = float(df.loc[in_week, "Time Spent"].sum()) / 60
     return all_skills, diet, this_week
 
 # ═══════════════════════════════════════════════════════════════
 # PLOTLY CHARTS
 # ═══════════════════════════════════════════════════════════════
 @st.cache_data(show_spinner=False)
-def build_area_chart(df: pd.DataFrame, accent_color: str, title: str):
-    daily = df.sort_values("Date").groupby("Date")["Time Spent"].sum().reset_index()
+def build_area_chart(df: pd.DataFrame, accent_color: str, title: str,
+                     font_color: str, today: date):
+    daily = df.groupby(_naive_dates(df["Date"]).dt.normalize())["Time Spent"].sum()
+    if not daily.empty:
+        # Days without study count as 0, so "7d avg" really means 7 days
+        end   = max(daily.index.max(), pd.Timestamp(today))
+        daily = daily.reindex(pd.date_range(daily.index.min(), end, freq="D"), fill_value=0)
+    daily = daily.rename_axis("Date").reset_index()
     daily["7d avg"]  = daily["Time Spent"].rolling(7,  min_periods=1).mean()
     daily["30d avg"] = daily["Time Spent"].rolling(30, min_periods=1).mean()
     fig = px.area(daily, x="Date", y="Time Spent", title=title,
@@ -531,44 +618,45 @@ def build_area_chart(df: pd.DataFrame, accent_color: str, title: str):
     fig.add_scatter(x=daily["Date"], y=daily["30d avg"], mode="lines", name="30d avg",
                     line=dict(color="cyan",   width=1.5, dash="dash"))
     fig.update_layout(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                      font_color="white", legend=dict(orientation="h", y=-0.22))
+                      font_color=font_color, legend=dict(orientation="h", y=-0.22))
     return fig
 
 @st.cache_data(show_spinner=False)
-def build_pie_chart(skill_names: tuple, skill_values: tuple):
+def build_pie_chart(skill_names: tuple, skill_values: tuple, font_color: str):
     emoji_names = tuple(add_emoji(s) for s in skill_names)
     fig = px.pie(names=emoji_names, values=skill_values, hole=0.5, title="Skill Diet")
     fig.update_layout(showlegend=False, plot_bgcolor="rgba(0,0,0,0)",
-                      paper_bgcolor="rgba(0,0,0,0)", font_color="white")
+                      paper_bgcolor="rgba(0,0,0,0)", font_color=font_color)
     return fig
 
 @st.cache_data(show_spinner=False)
-def build_heatmap(df: pd.DataFrame, accent_color: str):
-    cutoff    = _naive_ts(today_wib() - timedelta(days=90))
-    dates_col = _naive_dates(df["Date"])
+def build_heatmap(df: pd.DataFrame, accent_color: str, font_color: str, today: date):
+    cutoff    = _naive_ts(today - timedelta(days=90))
+    dates_col = _naive_dates(df["Date"]).dt.normalize()
     daily = (
-        df[dates_col >= cutoff]
-        .groupby(dates_col.dt.date)["Time Spent"]
-        .sum().reset_index()
+        df.groupby(dates_col)["Time Spent"].sum()
+        .reindex(pd.date_range(cutoff, _naive_ts(today), freq="D"), fill_value=0)
+        .rename_axis("Date").reset_index(name="Minutes")
     )
-    daily.columns = ["Date", "Minutes"]
-    daily["Date"] = pd.to_datetime(daily["Date"])
-    daily["Week"] = daily["Date"].dt.isocalendar().week.astype(str)
+    # Label weeks by their Monday: ISO week numbers sort wrongly across New Year
+    monday        = daily["Date"] - pd.to_timedelta(daily["Date"].dt.weekday, unit="D")
+    daily["Week"] = monday.dt.strftime("%d %b")
     daily["DOW"]  = daily["Date"].dt.day_name()
-    dow_order = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]
+    dow_order = SCHEDULE_DAYS
     fig = px.density_heatmap(
         daily, x="Week", y="DOW", z="Minutes",
-        category_orders={"DOW": dow_order},
+        category_orders={"DOW": dow_order, "Week": daily["Week"].unique().tolist()},
         color_continuous_scale=["#111111", accent_color],
         title="90-Day Study Heatmap",
     )
     fig.update_layout(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                      font_color="white", coloraxis_showscale=False,
+                      font_color=font_color, coloraxis_showscale=False,
                       yaxis=dict(categoryorder="array", categoryarray=dow_order))
+    fig.update_xaxes(type="category", title="Week of")
     return fig
 
 @st.cache_data(show_spinner=False)
-def build_skill_bars(diet: pd.Series, accent_color: str):
+def build_skill_bars(diet: pd.Series, accent_color: str, font_color: str):
     df_bar = diet.reset_index()
     df_bar.columns = ["Skill", "Minutes"]
     df_bar["Skill"] = df_bar["Skill"].apply(add_emoji)
@@ -577,22 +665,22 @@ def build_skill_bars(diet: pd.Series, accent_color: str):
                  title="Minutes Per Skill", color="Minutes",
                  color_continuous_scale=["#222222", accent_color])
     fig.update_layout(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                      font_color="white", coloraxis_showscale=False, showlegend=False)
+                      font_color=font_color, coloraxis_showscale=False, showlegend=False)
     return fig
 
 @st.cache_data(show_spinner=False)
-def build_daily_ring(today_mins: float, goal_mins: int, accent_color: str):
+def build_daily_ring(today_mins: float, goal_mins: int, accent_color: str, font_color: str):
     ceiling = max(float(goal_mins), today_mins, 1.0)
     fig = go.Figure(go.Indicator(
         mode="gauge+number", value=today_mins,
-        number={"suffix": " min", "font": {"color": "white", "size": 22}},
-        title={"text": f"Today vs {goal_mins} min goal", "font": {"color": "white", "size": 13}},
-        gauge={"axis": {"range": [0, ceiling], "tickcolor": "white"},
+        number={"suffix": " min", "font": {"color": font_color, "size": 22}},
+        title={"text": f"Today vs {goal_mins} min goal", "font": {"color": font_color, "size": 13}},
+        gauge={"axis": {"range": [0, ceiling], "tickcolor": font_color},
                "bar": {"color": accent_color}, "bgcolor": "rgba(0,0,0,0)",
-               "bordercolor": "rgba(255,255,255,0.2)",
-               "threshold": {"line": {"color": "white", "width": 2}, "value": goal_mins}},
+               "bordercolor": "rgba(128,128,128,0.4)",
+               "threshold": {"line": {"color": font_color, "width": 2}, "value": goal_mins}},
     ))
-    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color="white",
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color=font_color,
                       height=220, margin=dict(t=40, b=10, l=20, r=20))
     return fig
 
@@ -631,18 +719,39 @@ def _eco_changed(diet_dict: dict, threshold_pct: float = 5.0) -> bool:
     delta = sum(abs(diet_dict.get(k, 0) - old.get(k, 0)) for k in set(diet_dict) | set(old))
     return (delta / total * 100) >= threshold_pct
 
+def _strip_fences(text: str) -> str:
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip()).strip()
+
 def _parse_ai_json(text: str) -> dict:
-    for candidate in [
-        text.strip(),
-        text.strip().lstrip("```json").lstrip("```").rstrip("```").strip(),
-    ]:
-        try:
-            result = json.loads(candidate)
-            if isinstance(result, dict):
-                return result
-        except Exception:
-            pass
+    try:
+        result = json.loads(_strip_fences(text))
+        if isinstance(result, dict):
+            return {k: str(result.get(k) or "") for k in ("tip", "exercise", "resource")}
+    except Exception:
+        pass
     return {"tip": text.strip(), "exercise": "", "resource": ""}
+
+def _generate(api_key: str, prompt: str, json_mode: bool = False) -> str:
+    """One Gemini call, with model fallback and rate-limit bookkeeping."""
+    client = genai.Client(api_key=api_key)
+    config = (genai_types.GenerateContentConfig(response_mime_type="application/json")
+              if json_mode else None)
+    st.session_state.last_ai_time = now_wib()   # failed calls also start the cooldown
+    for i, model_name in enumerate(GEMINI_MODELS):
+        try:
+            response = client.models.generate_content(
+                model=model_name, contents=prompt, config=config)
+            break
+        except Exception as e:
+            unavailable = (getattr(e, "code", None) == 404
+                           or "no longer available" in str(e).lower())
+            if not unavailable or i == len(GEMINI_MODELS) - 1:
+                raise
+    text = (response.text or "").strip()
+    if not text:
+        raise RuntimeError("Gemini returned an empty response.")
+    st.session_state.ai_calls_today += 1
+    return text
 
 # ═══════════════════════════════════════════════════════════════
 # AI COACH
@@ -652,10 +761,9 @@ def get_ai_recommendation(api_key, skill_totals, target_skill="All Skills",
                           weekly_goal=5.0, this_week=0.0,
                           monthly_review=False) -> dict:
     if not api_key:
-        return {"tip": "Please provide a Gemini API key.", "exercise": "", "resource": ""}
+        return {"tip": "Please provide a Gemini API key.", "exercise": "", "resource": "",
+                "error": True}
     try:
-        genai.configure(api_key=api_key)
-        model   = genai.GenerativeModel("gemini-2.5-flash-lite")
         compact = json.dumps(skill_totals, separators=(",", ":"))
         weakest = min(skill_totals, key=skill_totals.get) if skill_totals else "General"
         ctx_parts = [f"Skills(mins):{compact}"]
@@ -674,12 +782,9 @@ def get_ai_recommendation(api_key, skill_totals, target_skill="All Skills",
         else:
             prompt = (f"English coach. {ctx}. "
                       f"Target weakest:{weakest}. ONE tip. ≤60 words. {json_fmt}")
-        result_text = model.generate_content(prompt).text
-        st.session_state.last_ai_time    = now_wib()
-        st.session_state.ai_calls_today += 1
-        return _parse_ai_json(result_text)
+        return _parse_ai_json(_generate(api_key, prompt, json_mode=True))
     except Exception as e:
-        return {"tip": f"AI Error: {str(e)}", "exercise": "", "resource": ""}
+        return {"tip": f"AI Error: {e}", "exercise": "", "resource": "", "error": True}
 
 # ═══════════════════════════════════════════════════════════════
 # ACHIEVEMENTS
@@ -711,7 +816,7 @@ def _get_schedule_done_from_data(today_items: list, today_date) -> set:
         item_id = item.get("id", "")
         if not item_id:
             continue
-        if today_data["Notes"].str.contains(item_id, na=False, regex=False).any():
+        if today_data["Notes"].astype(str).str.contains(item_id, regex=False).any():
             done_ids.add(item_id)
     return done_ids
 
@@ -732,36 +837,37 @@ def edit_schedule_dialog(item_id: str, all_skills: list):
     current_name  = item.get("name", "")
     current_day   = item.get("day", 0)
     current_skill = item.get("skill", all_skills[0] if all_skills else "Listening")
-    current_mins  = item.get("minutes", 30)
+    current_mins  = max(MIN_PLAN, min(MAX_PLAN, int(item.get("minutes", 30))))
+    if current_skill not in all_skills:
+        all_skills = all_skills + [current_skill]
 
     new_name = st.text_input(
         "Session Name (optional)",
         value=current_name,
         placeholder=f"e.g. Morning {current_skill} Practice",
-        key="edit_sched_name",
+        key=f"edit_sched_name_{item_id}",
     )
     new_day = st.selectbox(
         "Day", SCHEDULE_DAYS,
         index=current_day,
-        key="edit_sched_day",
+        key=f"edit_sched_day_{item_id}",
     )
-    skill_idx = (all_skills.index(current_skill)
-                 if current_skill in all_skills else 0)
+    skill_idx = all_skills.index(current_skill)
     new_skill = st.selectbox(
         "Skill", all_skills,
         index=skill_idx,
         format_func=add_emoji,
-        key="edit_sched_skill",
+        key=f"edit_sched_skill_{item_id}",
     )
     new_mins = st.number_input(
-        "Minutes (planned)", min_value=5, max_value=300,
+        "Minutes (planned)", min_value=MIN_PLAN, max_value=MAX_PLAN,
         value=current_mins,
-        key="edit_sched_mins",
+        key=f"edit_sched_mins_{item_id}",
     )
 
     cs, cc = st.columns(2)
     with cs:
-        if st.button("💾 Save", type="primary", use_container_width=True):
+        if st.button("💾 Save", type="primary", width="stretch"):
             for s in schedule:
                 if s.get("id") == item_id:
                     s["name"]    = new_name.strip()
@@ -775,7 +881,7 @@ def edit_schedule_dialog(item_id: str, all_skills: list):
             st.toast(f"✅ Updated: {display} on {new_day}", icon="📅")
             st.rerun()
     with cc:
-        if st.button("Cancel", use_container_width=True):
+        if st.button("Cancel", width="stretch"):
             st.rerun()
 
 # ═══════════════════════════════════════════════════════════════
@@ -829,12 +935,13 @@ def _extract_requested_minutes(text: str) -> tuple:
     no match                              → (None, False)
     """
     lower = text.lower()
-    time_pat = r'(\d+(?:[.,]\d+)?)\s*(jam|hour|hours|hr|hrs|menit|minutes|minute|mins|min)'
-    daily_pat = time_pat + r'\s*(?:per|a|setiap|tiap|each)\s*(?:hari|day)\b'
+    # \b after the unit: "2 minggu" must not be read as "2 min"
+    time_pat = r'(\d+(?:[.,]\d+)?)\s*(jam|hours|hour|hrs|hr|h|menit|mnt|minutes|minute|mins|min|m)\b'
+    daily_pat = time_pat + r'\s*(?:(?:per|a|setiap|tiap|each)\s*(?:hari|day)|sehari|daily)\b'
 
     def _to_mins(val_str, unit):
         v = float(val_str.replace(",", "."))
-        return int(round(v * 60)) if unit in ("jam","hour","hours","hr","hrs") else int(round(v))
+        return int(round(v * 60)) if unit in ("jam","hour","hours","hr","hrs","h") else int(round(v))
 
     # Check daily-total pattern first ("1 jam per hari")
     m = re.search(daily_pat, lower)
@@ -863,8 +970,7 @@ def _extract_sessions_per_day(text: str) -> tuple:
     pattern = (
         r'(\d+)\s*'
         r'(?:sesi|sessions?|skills?|jadwal|materi)\s*'
-        r'(?:per|a|setiap|tiap|each)\s*'
-        r'(?:hari|day)'
+        r'(?:(?:per|a|setiap|tiap|each)\s*(?:hari|day)|sehari|daily)'
     )
     m = re.search(pattern, lower)
     if m:
@@ -884,7 +990,6 @@ def _enforce_sessions_per_day(schedule: list, max_per_day: int) -> list:
     Gemini sometimes ignores session-count constraints even when they
     are clearly stated, so we enforce the limit here unconditionally.
     """
-    from collections import defaultdict
     day_counts: dict = defaultdict(int)
     result = []
     for item in schedule:
@@ -994,13 +1099,13 @@ def _build_schedule_ai_prompt(
         example_json +
         "]}\n"
         f"Rules:\n"
-        f"- Pick 5 active study days from Mon-Sun (skip 2 rest days)\n"
+        f"- Pick 5 study days (2 rest days), unless the user asks for specific days "
+        f"or a different number of days\n"
         f"- Each active day gets EXACTLY {requested_sessions} session(s) — no more, no fewer\n"
         f"- Do NOT put the same skill twice on the same day\n"
         f"- Prioritise the weakest skill overall but spread all skills across the week\n"
         f"- {minutes_note}\n"
         f"- Only use skill names from the valid list above\n"
-        f"- Total = 5 days × {requested_sessions} sessions = {5 * requested_sessions} sessions\n"
         "- Every session MUST include a \"method\" field: a clear 1-2 sentence activity "
         "the user should do (e.g. \"Watch a 10-min YouTube video in English and write down 5 new words you hear\"). "
         "Make it practical and specific to the skill."
@@ -1075,6 +1180,32 @@ def _resolve_skill(raw: str, all_skills: list) -> str:
     return max(all_skills, key=lambda s: _score(s, raw))
 
 
+def _normalise_sessions(raw_items: list, all_skills: list) -> list:
+    """Turn whatever the model returned into safe, uniform session dicts."""
+    day_names = {d.lower(): i for i, d in enumerate(SCHEDULE_DAYS)}
+    sessions  = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_day = str(item.get("day", 0)).strip().lower()
+        try:
+            day = day_names[raw_day] if raw_day in day_names else int(float(raw_day)) % 7
+        except ValueError:
+            continue
+        try:
+            minutes = int(float(item.get("minutes", 30)))
+        except (TypeError, ValueError):
+            minutes = 30
+        sessions.append({
+            "skill":   _resolve_skill(str(item.get("skill") or ""), all_skills),
+            "day":     day,
+            "minutes": max(MIN_PLAN, min(MAX_PLAN, minutes)),
+            "name":    str(item.get("name") or "").strip(),
+            "method":  " ".join(str(item.get("method") or "").split()),
+        })
+    return sessions
+
+
 def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int):
     """
     Render AI-suggested schedule sessions grouped by day.
@@ -1086,26 +1217,9 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
 
     accent = st.session_state.accent_color
 
-    # ── Normalise & resolve all items first ───────────────────
-    normalised = []
-    for item in schedule_items:
-        skill   = _resolve_skill(item.get("skill", "General"), all_skills)
-        day_raw = item.get("day", 0)
-        day_idx = (
-            SCHEDULE_DAYS.index(day_raw)
-            if isinstance(day_raw, str) and day_raw in SCHEDULE_DAYS
-            else int(day_raw) % 7
-        )
-        normalised.append({
-            "skill":   skill,
-            "day":     day_idx,
-            "minutes": int(item.get("minutes", 30)),
-            "name":    item.get("name", "").strip(),
-            "method":  item.get("method", "").strip(),
-        })
+    normalised = _normalise_sessions(schedule_items, all_skills)
 
     # ── Group by day, preserving Mon→Sun order ────────────────
-    from collections import defaultdict
     by_day = defaultdict(list)
     for item in normalised:
         by_day[item["day"]].append(item)
@@ -1135,7 +1249,7 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
             skill   = item["skill"]
             mins    = item["minutes"]
             name    = item["name"]
-            display = name or add_emoji(skill)
+            display = html.escape(name or add_emoji(skill))
             already = (skill, day_idx, mins) in existing_keys
 
             added_badge = (
@@ -1145,7 +1259,7 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
             method      = item.get("method", "").strip()
             method_html = (
                 f"<div style='font-size:0.72rem;opacity:0.75;margin-top:4px;"
-                f"font-style:italic;line-height:1.4'>📌 {method}</div>"
+                f"font-style:italic;line-height:1.4'>📌 {html.escape(method)}</div>"
                 if method else ""
             )
             divider = (
@@ -1157,7 +1271,7 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
                 f"{divider}"
                 f"<div><b>{display}</b>&nbsp;"
                 f"<span style='font-size:0.74rem;opacity:0.60'>"
-                f"{add_emoji(skill)} · {mins} min"
+                f"{html.escape(add_emoji(skill))} · {mins} min"
                 f"</span>{added_badge}"
                 f"{method_html}</div>"
             )
@@ -1184,7 +1298,7 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
             if st.button(
                 f"➕ Add {day_name} ({len(day_addable)} session(s))",
                 key=f"sched_add_day_{msg_idx}_{day_idx}",
-                use_container_width=True,
+                width="stretch",
                 help=f"Add all sessions for {day_name}",
             ):
                 for item in day_addable:
@@ -1211,7 +1325,7 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
             f"➕ Add All {len(addable)} Sessions to Schedule",
             key=f"sched_add_all_{msg_idx}",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         ):
             for item in addable:
                 st.session_state.study_schedule.append({
@@ -1230,12 +1344,30 @@ def _render_schedule_cards(schedule_items: list, all_skills: list, msg_idx: int)
 # ═══════════════════════════════════════════════════════════════
 # FREE-FORM AI CHAT (with schedule detection)
 # ═══════════════════════════════════════════════════════════════
+def _queue_chat(text: str = None):
+    st.session_state["_chat_pending"] = text or st.session_state.get("ai_chat_input")
+
+def _clear_chat():
+    st.session_state.ai_chat_history = []
+
 @st.fragment
 def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
                    this_week: float = 0.0, today_mins: float = 0.0,
                    all_skills: list = None):
-    accent      = st.session_state.accent_color
     _all_skills = all_skills or []
+
+    # A new message is queued by a callback, so this run draws everything in order
+    user_input = st.session_state.pop("_chat_pending", None)
+    if user_input and st.session_state.gemini_key:
+        allowed, reason, _ = _check_ai_rate_limit()
+        if allowed:
+            st.session_state.ai_chat_history = (
+                st.session_state.ai_chat_history
+                + [{"role": "user", "content": user_input}]
+            )[-19:]
+        else:
+            st.warning(f"⏳ {reason} Message not sent: “{user_input}”")
+            user_input = None
 
     hcol, bcol = st.columns([4, 1])
     with hcol:
@@ -1246,10 +1378,8 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
         )
     with bcol:
         if st.session_state.ai_chat_history:
-            if st.button("🗑️ Clear", use_container_width=True,
-                         help="Clear chat history"):
-                st.session_state.ai_chat_history = []
-                st.rerun()
+            st.button("🗑️ Clear", width="stretch", help="Clear chat history",
+                      on_click=_clear_chat)
 
     if not st.session_state.gemini_key:
         st.info("💡 Add your Gemini API key in the sidebar to use this feature.")
@@ -1262,6 +1392,10 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
             st.markdown(msg["content"])
             if msg["role"] == "assistant" and msg.get("schedule_data"):
                 _render_schedule_cards(msg["schedule_data"], _all_skills, msg_idx)
+
+    if user_input:
+        _answer_chat(user_input, diet_dict, streak, level, this_week,
+                     today_mins, _all_skills)
 
     # ── Suggestion chips (shown only on empty history) ────────
     if not st.session_state.ai_chat_history:
@@ -1278,29 +1412,17 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
         ]
         scols = st.columns(2)
         for i, s in enumerate(suggestions):
-            if scols[i % 2].button(s, key=f"suggest_{i}", use_container_width=True):
-                st.session_state["_chat_prefill"] = s
-                st.rerun()
+            scols[i % 2].button(s, key=f"suggest_{i}", width="stretch",
+                                on_click=_queue_chat, args=(s,))
 
-    # ── Chat input ────────────────────────────────────────────
-    prefill    = st.session_state.pop("_chat_prefill", "")
-    user_input = st.chat_input(
+    st.chat_input(
         "Ask your coach anything… e.g. 'Make me a weekly study schedule'",
         key="ai_chat_input",
+        on_submit=_queue_chat,
     )
-    if not user_input and prefill:
-        user_input = prefill
 
-    if not user_input:
-        return
 
-    allowed, reason, _ = _check_ai_rate_limit()
-    if not allowed:
-        st.toast(f"⏳ {reason}", icon="🚦")
-        return
-
-    st.session_state.ai_chat_history.append({"role": "user", "content": user_input})
-
+def _answer_chat(user_input, diet_dict, streak, level, this_week, today_mins, _all_skills):
     tracker_ctx = _build_tracker_context(
         diet_dict, streak, level, this_week,
         float(st.session_state.weekly_goal),
@@ -1340,27 +1462,16 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("Thinking…"):
             try:
-                genai.configure(api_key=st.session_state.gemini_key)
-                model    = genai.GenerativeModel("gemini-2.5-flash-lite")
-                response = model.generate_content(full_prompt)
-                raw_text = response.text.strip()
-                st.session_state.last_ai_time    = now_wib()
-                st.session_state.ai_calls_today += 1
-
+                reply = _generate(st.session_state.gemini_key, full_prompt,
+                                  json_mode=is_sched_req)
                 if is_sched_req:
-                    reply, schedule_data = _parse_ai_schedule(raw_text)
-                    if not reply and not schedule_data:
-                        reply         = raw_text
-                        schedule_data = []
-                    elif schedule_data:
-                        # ── FIX: enforce session limit per day ──────────
-                        schedule_data = _enforce_sessions_per_day(
-                            schedule_data, max_sessions_per_day
-                        )
-                else:
-                    reply         = raw_text
-                    schedule_data = []
-
+                    reply, raw_sessions = _parse_ai_schedule(reply)
+                    # Gemini sometimes ignores the sessions-per-day limit
+                    schedule_data = _enforce_sessions_per_day(
+                        _normalise_sessions(raw_sessions, _all_skills),
+                        max_sessions_per_day,
+                    )
+                    reply = reply or "Here is your suggested schedule."
             except Exception as e:
                 reply         = f"⚠️ Error: {e}"
                 schedule_data = []
@@ -1378,20 +1489,30 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
         "content":       reply,
         "schedule_data": schedule_data,
     })
-    st.session_state.ai_chat_history = st.session_state.ai_chat_history[-20:]
-    st.rerun()
 
 # ═══════════════════════════════════════════════════════════════
 # MULTI-SKILL LOG DIALOG
 # ═══════════════════════════════════════════════════════════════
+def _new_log_row(skill: str) -> dict:
+    # A stable id per row keeps each widget's value with its row after a delete
+    return {"id": uuid.uuid4().hex[:8], "skill": skill, "minutes": 30}
+
+# Callbacks instead of st.rerun(): st.rerun() inside a dialog closes the dialog
+def _add_log_row(skill: str):
+    st.session_state.log_rows.append(_new_log_row(skill))
+
+def _remove_log_row(row_id: str):
+    st.session_state.log_rows = [r for r in st.session_state.log_rows if r["id"] != row_id]
+
+def _reset_log_rows(skill: str):
+    st.session_state.log_rows = [_new_log_row(skill)]
+
 @st.dialog("➕ Log New Study Session")
 def log_session_dialog(available_skills):
-    if st.session_state.log_rows is None:
-        st.session_state.log_rows = [
-            {"skill": available_skills[0], "minutes": 30}
-        ]
+    if not st.session_state.log_rows:
+        _reset_log_rows(available_skills[0])
 
-    d = st.date_input("Date", today_wib())
+    d = st.date_input("Date", today_wib(), max_value=today_wib())
     n = st.text_input("Notes (applies to all skills logged)", placeholder="e.g. Focused on past tense")
 
     st.markdown("**Skills to log:**")
@@ -1401,106 +1522,89 @@ def log_session_dialog(available_skills):
     hc2.caption("Minutes")
     hc3.caption("")
 
-    rows       = st.session_state.log_rows
-    delete_idx = None
+    rows    = st.session_state.log_rows
+    entries = []
 
-    for i, row in enumerate(rows):
+    for row in rows:
         c1, c2, c3 = st.columns([3, 2, 1])
         skill_idx = (available_skills.index(row["skill"])
                      if row["skill"] in available_skills else 0)
         with c1:
-            st.selectbox(
-                f"skill_{i}", available_skills,
+            skill = st.selectbox(
+                "Skill", available_skills,
                 index=skill_idx,
                 format_func=add_emoji,
-                key=f"log_skill_{i}",
+                key=f"log_skill_{row['id']}",
                 label_visibility="collapsed",
             )
         with c2:
-            st.number_input(
-                f"mins_{i}", min_value=1, max_value=600,
+            minutes = st.number_input(
+                "Minutes", min_value=1, max_value=600,
                 value=row["minutes"],
-                key=f"log_mins_{i}",
+                key=f"log_mins_{row['id']}",
                 label_visibility="collapsed",
             )
         with c3:
             if len(rows) > 1:
-                if st.button("🗑️", key=f"log_del_{i}", help="Remove this row"):
-                    delete_idx = i
-
-    if delete_idx is not None:
-        st.session_state.log_rows.pop(delete_idx)
-        st.rerun()
+                st.button("🗑️", key=f"log_del_{row['id']}", help="Remove this row",
+                          on_click=_remove_log_row, args=(row["id"],))
+        entries.append((skill, int(minutes)))
 
     ba, br, bs = st.columns([1, 1, 2])
 
     with ba:
-        if st.button("➕ Add Skill", use_container_width=True):
-            st.session_state.log_rows.append(
-                {"skill": available_skills[0], "minutes": 30}
-            )
-            st.rerun()
+        st.button("➕ Add Skill", width="stretch",
+                  on_click=_add_log_row, args=(available_skills[0],))
 
     with br:
-        if st.button("🔄 Reset", use_container_width=True):
-            st.session_state.log_rows = [
-                {"skill": available_skills[0], "minutes": 30}
-            ]
-            st.rerun()
+        st.button("🔄 Reset", width="stretch",
+                  on_click=_reset_log_rows, args=(available_skills[0],))
 
     with bs:
-        if st.button("💾 Log & Sync", type="primary", use_container_width=True):
-            new_rows_data = []
-            for i in range(len(st.session_state.log_rows)):
-                skill   = st.session_state.get(f"log_skill_{i}", available_skills[0])
-                minutes = int(st.session_state.get(f"log_mins_{i}", 30))
-                new_rows_data.append({
-                    "Date":       pd.Timestamp(d),
-                    "Skill":      skill,
-                    "Time Spent": minutes,
-                    "Notes":      n,
-                })
-
-            new_df     = pd.DataFrame(new_rows_data)
-            updated_df = pd.concat([st.session_state.df, new_df], ignore_index=True)
+        if st.button("💾 Log & Sync", type="primary", width="stretch"):
+            new_df = pd.DataFrame([
+                {"Date": pd.Timestamp(d), "Skill": skill, "Time Spent": minutes, "Notes": n}
+                for skill, minutes in entries
+            ])
 
             with st.spinner("Saving to GitHub…"):
-                sha = save_to_github(
-                    st.session_state.saved_token,
-                    st.session_state.saved_repo,
-                    "data.csv",
-                    updated_df,
-                )
+                error = append_to_log(new_df)
 
-            if sha:
-                st.session_state.df       = updated_df
-                st.session_state.file_sha = sha
+            if error is None:
                 st.session_state.log_rows = None
-                _invalidate_derived_cache()
-                load_data_from_github.clear()
-                total_logged = sum(r["Time Spent"] for r in new_rows_data)
-                summary = " · ".join(
-                    f"{add_emoji(r['Skill'])} {r['Time Spent']}m"
-                    for r in new_rows_data
-                )
+                total_logged = sum(m for _, m in entries)
+                summary = " · ".join(f"{add_emoji(sk)} {m}m" for sk, m in entries)
                 st.toast(
-                    f"✅ Logged {len(new_rows_data)} skill(s) · {total_logged} min total\n{summary}",
+                    f"✅ Logged {len(entries)} skill(s) · {total_logged} min total\n{summary}",
                     icon="📚",
                 )
                 st.rerun()
             else:
-                st.warning("⚠️ Entry NOT saved. Fix the error above and try again.")
+                st.error(f"⚠️ Entry NOT saved: {error}")
 
     if len(rows) > 1:
-        total_preview = sum(
-            int(st.session_state.get(f"log_mins_{i}", row["minutes"]))
-            for i, row in enumerate(rows)
-        )
+        total_preview = sum(m for _, m in entries)
         st.caption(f"📊 Total: **{total_preview} minutes** across {len(rows)} skills")
 
 # ═══════════════════════════════════════════════════════════════
 # STUDY SCHEDULE WIDGET
 # ═══════════════════════════════════════════════════════════════
+def _log_scheduled_session(item_id: str, skill: str, plan_mins: int, label: str):
+    """Checkbox callback: log the session; untick again if saving fails."""
+    actual_mins = int(st.session_state.get(f"sched_override_{item_id}", plan_mins))
+    error = append_to_log(pd.DataFrame({
+        "Date":       [pd.Timestamp(today_wib())],
+        "Skill":      [skill],
+        "Time Spent": [actual_mins],
+        "Notes":      [f"📅 Auto-logged: {item_id}"],
+    }))
+    if error:
+        st.session_state[f"sched_chk_{item_id}"] = False
+        st.toast(f"❌ Failed to save: {error}")
+    else:
+        diff_note = f" (override from {plan_mins} min)" if actual_mins != plan_mins else ""
+        st.toast(f"✅ {label} — {actual_mins} min logged!{diff_note}", icon="📅")
+
 def render_schedule_widget(all_skills: list):
     schedule = st.session_state.study_schedule
     if not schedule:
@@ -1527,41 +1631,43 @@ def render_schedule_widget(all_skills: list):
             skill_name = item.get("skill", "General")
             plan_mins  = item.get("minutes", 30)
             item_label = item.get("name", "").strip() or add_emoji(skill_name)
+            safe_label = html.escape(item_label)
 
             if is_done:
                 st.markdown(
                     f"<div style='opacity:0.55;text-decoration:line-through;"
-                    f"padding:8px 4px;'>✅ {item_label} — {plan_mins} min</div>",
+                    f"padding:8px 4px;'>✅ {safe_label} — {plan_mins} min</div>",
                     unsafe_allow_html=True,
                 )
             else:
                 col_chk, col_label, col_mins = st.columns([1, 5, 2])
 
                 with col_chk:
-                    checked = st.checkbox(
-                        "",
-                        value=False,
+                    st.checkbox(
+                        "Done",
                         key=f"sched_chk_{item_id}",
                         label_visibility="collapsed",
+                        on_change=_log_scheduled_session,
+                        args=(item_id, skill_name, plan_mins, item_label),
                     )
                 with col_label:
                     method_widget = item.get("method", "").strip()
                     method_line   = (
                         f"  \n<span style='font-size:0.72rem;opacity:0.65;font-style:italic'>"
-                        f"📌 {method_widget}</span>"
+                        f"📌 {html.escape(method_widget)}</span>"
                         if method_widget else ""
                     )
                     skill_line    = (
                         f"  \n<span style='font-size:0.78rem;opacity:0.6'>"
-                        f"{add_emoji(skill_name)}</span>"
+                        f"{html.escape(add_emoji(skill_name))}</span>"
                         if item.get("name") else ""
                     )
                     st.markdown(
-                        f"**{item_label}**{skill_line}{method_line}",
+                        f"**{safe_label}**{skill_line}{method_line}",
                         unsafe_allow_html=True,
                     )
                 with col_mins:
-                    override_mins = st.number_input(
+                    st.number_input(
                         "min",
                         min_value=1,
                         max_value=600,
@@ -1570,43 +1676,6 @@ def render_schedule_widget(all_skills: list):
                         label_visibility="collapsed",
                         help=f"Planned: {plan_mins} min — override for today only",
                     )
-
-                if checked:
-                    actual_mins = int(
-                        st.session_state.get(f"sched_override_{item_id}", plan_mins)
-                    )
-                    new_row = pd.DataFrame({
-                        "Date":       [pd.Timestamp(today)],
-                        "Skill":      [skill_name],
-                        "Time Spent": [actual_mins],
-                        "Notes":      [f"📅 Auto-logged: {item_id}"],
-                    })
-                    updated_df = pd.concat(
-                        [st.session_state.df, new_row], ignore_index=True
-                    )
-                    with st.spinner(f"Logging {item_label}…"):
-                        sha = save_to_github(
-                            st.session_state.saved_token,
-                            st.session_state.saved_repo,
-                            "data.csv",
-                            updated_df,
-                        )
-                    if sha:
-                        st.session_state.df       = updated_df
-                        st.session_state.file_sha = sha
-                        _invalidate_derived_cache()
-                        load_data_from_github.clear()
-                        diff_note = (
-                            f" (override from {plan_mins} min)"
-                            if actual_mins != plan_mins else ""
-                        )
-                        st.toast(
-                            f"✅ {item_label} — {actual_mins} min logged!{diff_note}",
-                            icon="📅",
-                        )
-                        st.rerun()
-                    else:
-                        st.error("❌ Failed to save. Check your GitHub settings.")
 
         # ── Progress bar ──────────────────────────────────────
         if today_items:
@@ -1632,27 +1701,26 @@ def render_schedule_widget(all_skills: list):
 # ═══════════════════════════════════════════════════════════════
 with st.sidebar:
     st.header("🔑 Connection")
-    st.text_input("GitHub Token",   type="password", key="saved_token",  disabled=using_secrets)
-    st.text_input("Repo",                            key="saved_repo",   disabled=using_secrets)
-    st.text_input("Gemini API Key", type="password", key="gemini_key",   disabled=using_secrets)
+    if using_secrets:
+        # Never put secrets into input widgets: their value is sent to the browser
+        st.success("Credentials loaded from secrets.")
+    else:
+        st.text_input("GitHub Token",   type="password", key="saved_token")
+        st.text_input("Repo",                            key="saved_repo")
+        st.text_input("Gemini API Key", type="password", key="gemini_key")
 
-    if st.button("🔄 Refresh Application", use_container_width=True):
+    if st.button("🔄 Refresh Application", width="stretch"):
         load_data_from_github.clear()
         load_config_from_github.clear()
-        _invalidate_derived_cache()
+        st.session_state.df = None      # forces a fresh load on the rerun
+        st.session_state.loaded_source = None
         st.rerun()
 
     st.divider()
 
-    theme_map = {
-        "Emerald City":  "#00CC96",
-        "Ocean Deep":    "#0099FF",
-        "Sunset Orange": "#FF5733",
-        "Royal Purple":  "#8E44AD",
-    }
-    st.selectbox("Theme", list(theme_map.keys()), key="theme_selector",
+    st.selectbox("Theme", list(THEMES), key="theme_selector",
                  on_change=sync_config_to_github)
-    st.session_state.accent_color = theme_map[st.session_state.theme_selector]
+    st.session_state.accent_color = THEMES[st.session_state.theme_selector]
 
     st.toggle("☀️ Light Mode",        key="light_mode",      on_change=sync_config_to_github)
     st.slider("Weekly Goal (Hours)",  1, 40,  key="weekly_goal",      on_change=sync_config_to_github)
@@ -1717,23 +1785,18 @@ def render_metrics(total_hrs, level, xp, this_week, streak):
 # ═══════════════════════════════════════════════════════════════
 @st.fragment
 def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
-    _today_local  = today_wib().isoformat()
-    _cap_local    = int(st.session_state.get("ai_daily_cap_setting", AI_DAILY_CAP))
-    display_calls = (st.session_state.ai_calls_today
-                     if st.session_state.ai_call_date == _today_local else 0)
-
-    skill_options  = ["All Skills"] + all_skills
-    current_target = st.session_state.ai_target_skill
-    if current_target not in skill_options:
-        current_target = "All Skills"
-    st.session_state.ai_target_skill = st.selectbox(
+    skill_options = ["All Skills"] + all_skills
+    if st.session_state.ai_target_skill not in skill_options:
+        st.session_state.ai_target_skill = "All Skills"
+    # Bound directly by key: deriving `index` from state made picks need two clicks
+    st.selectbox(
         "🎯 Coach focus:", skill_options,
-        index=skill_options.index(current_target),
         format_func=lambda x: x if x == "All Skills" else add_emoji(x),
-        key="ai_skill_select",
+        key="ai_target_skill",
     )
 
     def _fire_ai(monthly_review=False):
+        """Returns None on success, else the error message."""
         last_tip = (st.session_state.last_ai_response.get("tip", "")
                     if st.session_state.last_ai_response else "")
         resp = get_ai_recommendation(
@@ -1743,12 +1806,13 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
             weekly_goal=float(st.session_state.weekly_goal),
             this_week=this_week, monthly_review=monthly_review,
         )
-        st.session_state.last_ai_response   = resp
-        st.session_state.last_ai_rec        = resp.get("tip", "")
+        # Remember the attempt even if it failed, so Auto mode doesn't retry in a loop
         st.session_state.last_diet_hash     = _diet_hash(diet_dict)
         st.session_state.last_diet_snapshot = dict(diet_dict)
-        if monthly_review:
-            st.session_state.last_monthly_review = today_wib().isoformat()
+        if resp.get("error"):
+            return resp["tip"]          # don't store errors or lock the monthly review
+        st.session_state.last_ai_response = resp
+        st.session_state.last_ai_rec      = resp.get("tip", "")
         entry = {
             "time":     now_wib().strftime("%Y-%m-%d %H:%M WIB"),
             "skill":    st.session_state.ai_target_skill,
@@ -1758,6 +1822,18 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
             "monthly":  monthly_review,
         }
         st.session_state.ai_history = ([entry] + st.session_state.ai_history)[:5]
+        if monthly_review:
+            st.session_state.last_monthly_review = today_wib().isoformat()
+            sync_config_to_github()
+        return None
+
+    def _run_ai(label, monthly_review=False):
+        with st.status(label, expanded=False) as status:
+            error = _fire_ai(monthly_review)
+            status.update(label="❌ AI request failed" if error else "✅ Coach ready",
+                          state="error" if error else "complete")
+        if error:
+            st.error(error)
 
     def _show_cooldown(wait_secs, reason):
         if wait_secs > 0:
@@ -1770,58 +1846,52 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
         else:
             st.caption(f"⏳ {reason}")
 
-    if st.session_state.ask_ai_auto and st.session_state.gemini_key:
-        current_hash = _diet_hash(diet_dict)
-        data_changed = current_hash != st.session_state.last_diet_hash
+    # Buttons stay available in Auto mode too (it used to hide Monthly Review)
+    col_ask, col_monthly = st.columns([2, 1])
+    with col_ask:
+        ask_clicked = st.button("💬 Ask Coach", width="stretch")
+    with col_monthly:
+        _last_mr = st.session_state.get("last_monthly_review", "")
+        try:
+            _can_review = (today_wib() - date.fromisoformat(_last_mr)).days >= 30
+        except ValueError:
+            _can_review = True
+        monthly_clicked = st.button(
+            "📅 Monthly Review" if _can_review else "✅ Done this month",
+            width="stretch",
+            disabled=not _can_review,
+        )
+
+    if ask_clicked or monthly_clicked:
+        allowed, reason, wait_secs = _check_ai_rate_limit()
+        if allowed:
+            _run_ai("📅 Preparing monthly review..." if monthly_clicked else "🤖 Thinking...",
+                    monthly_review=monthly_clicked)
+        else:
+            st.toast(f"⏳ {reason}", icon="🚦")
+            _show_cooldown(wait_secs, reason)
+    elif st.session_state.ask_ai_auto and st.session_state.gemini_key:
+        data_changed = _diet_hash(diet_dict) != st.session_state.last_diet_hash
         if st.session_state.get("eco_mode", False):
             data_changed = data_changed and _eco_changed(diet_dict)
         if data_changed:
             allowed, reason, wait_secs = _check_ai_rate_limit()
             if allowed:
-                with st.status("🤖 Coach is thinking...", expanded=False) as _s:
-                    _fire_ai()
-                    _s.update(label="✅ Coach ready", state="complete")
+                _run_ai("🤖 Coach is thinking...")
             else:
-                if not st.session_state.last_ai_rec:
-                    st.toast(f"⏳ {reason}", icon="🤖")
                 _show_cooldown(wait_secs, reason)
-    else:
-        col_ask, col_monthly = st.columns([2, 1])
-        with col_ask:
-            if st.button("💬 Ask Coach", use_container_width=True):
-                allowed, reason, wait_secs = _check_ai_rate_limit()
-                if allowed:
-                    with st.status("🤖 Thinking...", expanded=False) as _s:
-                        _fire_ai()
-                        _s.update(label="✅ Done", state="complete")
-                else:
-                    st.toast(f"⏳ {reason}", icon="🚦")
-                    _show_cooldown(wait_secs, reason)
-        with col_monthly:
-            _last_mr    = st.session_state.get("last_monthly_review", "")
-            _can_review = (not _last_mr) or (
-                (today_wib() - datetime.fromisoformat(_last_mr).date()).days >= 30
-            )
-            if st.button(
-                "📅 Monthly Review" if _can_review else "✅ Done this month",
-                use_container_width=True,
-                disabled=not _can_review,
-            ):
-                allowed, reason, wait_secs = _check_ai_rate_limit()
-                if allowed:
-                    with st.status("📅 Preparing monthly review...", expanded=False) as _s:
-                        _fire_ai(monthly_review=True)
-                        _s.update(label="✅ Review ready", state="complete")
-                else:
-                    st.toast(f"⏳ {reason}", icon="🚦")
-                    _show_cooldown(wait_secs, reason)
 
     accent = st.session_state.accent_color
     resp   = st.session_state.last_ai_response
     if resp:
-        tip        = resp.get("tip", "")
-        exercise   = resp.get("exercise", "")
-        resource   = resp.get("resource", "")
+        def _safe(key):
+            return html.escape(resp.get(key, "")).replace("\n", "<br>")
+        tip        = _safe("tip")
+        exercise   = _safe("exercise")
+        resource   = _safe("resource")
+        # Read after any call above, so the counter isn't one behind
+        display_calls = st.session_state.ai_calls_today
+        _cap_local    = int(st.session_state.ai_daily_cap_setting)
         is_monthly = (st.session_state.ai_history[0].get("monthly", False)
                       if st.session_state.ai_history else False)
         with st.expander(
@@ -1874,36 +1944,24 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
 @st.fragment
 def render_tab_dashboard(df, diet, accent_color, today_mins, daily_goal_mins):
     mobile = st.session_state.get("mobile_mode", False)
+    today  = today_wib()
+    font   = chart_font_color()
+    area   = build_area_chart(df, accent_color, "Study Mountain", font, today)
+    pie    = build_pie_chart(tuple(diet.index), tuple(diet.values), font)
+    heat   = build_heatmap(df, accent_color, font, today)
+    ring   = build_daily_ring(today_mins, daily_goal_mins, accent_color, font)
+    bars   = build_skill_bars(diet, accent_color, font)
     if mobile:
-        for fig in [
-            build_area_chart(df, accent_color, "Study Mountain"),
-            build_pie_chart(tuple(diet.index), tuple(diet.values)),
-            build_heatmap(df, accent_color),
-            build_daily_ring(today_mins, daily_goal_mins, accent_color),
-            build_skill_bars(diet, accent_color),
-        ]:
-            st.plotly_chart(fig, use_container_width=True)
+        for fig in (area, pie, heat, ring, bars):
+            st.plotly_chart(fig, width="stretch")
     else:
         c1, c2 = st.columns([2, 1])
-        with c1:
-            st.plotly_chart(
-                build_area_chart(df, accent_color, "Study Mountain"),
-                use_container_width=True,
-            )
-        with c2:
-            st.plotly_chart(
-                build_pie_chart(tuple(diet.index), tuple(diet.values)),
-                use_container_width=True,
-            )
+        c1.plotly_chart(area, width="stretch")
+        c2.plotly_chart(pie, width="stretch")
         c3, c4 = st.columns([3, 1])
-        with c3:
-            st.plotly_chart(build_heatmap(df, accent_color), use_container_width=True)
-        with c4:
-            st.plotly_chart(
-                build_daily_ring(today_mins, daily_goal_mins, accent_color),
-                use_container_width=True,
-            )
-        st.plotly_chart(build_skill_bars(diet, accent_color), use_container_width=True)
+        c3.plotly_chart(heat, width="stretch")
+        c4.plotly_chart(ring, width="stretch")
+        st.plotly_chart(bars, width="stretch")
 
 # ═══════════════════════════════════════════════════════════════
 # FRAGMENT: History Tab
@@ -1914,12 +1972,8 @@ def render_tab_history(all_skills: list):
 
     st.info("💡 Edit or delete rows, then press **💾 Save Changes** to sync to GitHub.")
 
-    _date_col = (current_df["Date"].dt.strftime("%Y-%m-%d")
-                 if pd.api.types.is_datetime64_any_dtype(current_df["Date"])
-                 else current_df["Date"])
-    csv_bytes = current_df.assign(Date=_date_col).to_csv(index=False).encode("utf-8")
     st.download_button(
-        label="⬇️ Export CSV", data=csv_bytes,
+        label="⬇️ Export CSV", data=_log_to_csv(current_df).encode("utf-8"),
         file_name=f"english_pro_{today_wib().strftime('%Y%m%d')}.csv",
         mime="text/csv",
     )
@@ -1927,45 +1981,53 @@ def render_tab_history(all_skills: list):
     edited_df = st.data_editor(
         current_df,
         column_config={
-            "Date":  st.column_config.DateColumn(),
+            "Date":  st.column_config.DateColumn(default=today_wib()),
             "Skill": st.column_config.SelectboxColumn(options=all_skills),
         },
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         num_rows="dynamic",
-        key="history_editor",
+        # A new key after every save/log, so old edits aren't re-applied to new rows
+        key=f"history_editor_{st.session_state.editor_version}",
     )
 
-    if st.button("💾 Save Changes to GitHub", type="primary", use_container_width=True):
-        if "Date" in edited_df.columns:
-            edited_df["Date"] = pd.to_datetime(edited_df["Date"], errors="coerce")
-        if "Time Spent" in edited_df.columns:
-            edited_df["Time Spent"] = (
-                pd.to_numeric(edited_df["Time Spent"], errors="coerce")
-                .fillna(0).astype(int)
-            )
-        edited_df = edited_df.dropna(subset=["Date"]).reset_index(drop=True)
+    if st.button("💾 Save Changes to GitHub", type="primary", width="stretch"):
+        edited = edited_df.copy()
+        edited["Date"] = pd.to_datetime(edited["Date"], errors="coerce")
+        minutes = pd.to_numeric(edited["Time Spent"], errors="coerce").fillna(0)
+        blank   = edited["Date"].isna() & edited["Skill"].isna() & (minutes == 0)
+        edited, minutes = edited[~blank], minutes[~blank]
+
+        if edited["Date"].isna().any():
+            st.error("Some rows have no date. Fill them in (nothing was saved).")
+            return
+
+        edited = edited.assign(**{
+            "Time Spent": minutes.round().astype(int),
+            "Skill":      edited["Skill"].fillna("General"),
+            "Notes":      edited["Notes"].fillna(""),
+        }).sort_values("Date", ascending=False).reset_index(drop=True)
 
         with st.spinner("Saving…"):
-            sha = save_to_github(
-                st.session_state.saved_token,
-                st.session_state.saved_repo,
-                "data.csv",
-                edited_df,
-            )
-        if sha:
-            st.session_state.df       = edited_df
-            st.session_state.file_sha = sha
-            _invalidate_derived_cache()
-            load_data_from_github.clear()
+            error = replace_log(edited)
+        if error is None:
             st.toast("✅ Changes saved to GitHub!", icon="💾")
             st.rerun()
         else:
-            st.error("❌ Save failed. Check your GitHub token and repo in the sidebar.")
+            st.error(f"❌ Save failed: {error}")
 
 # ═══════════════════════════════════════════════════════════════
 # FRAGMENT: Trophies Tab
 # ═══════════════════════════════════════════════════════════════
+def _save_reward():
+    st.session_state.milestone_reward = st.session_state.reward_input
+    sync_config_to_github()
+
+def _claim_reward():
+    st.session_state.milestone_claimed_date = today_wib().isoformat()
+    st.session_state["_celebrate"] = True
+    sync_config_to_github()     # so the claim survives a page reload
+
 @st.fragment
 def render_tab_trophies(total_hrs, streak, unique_skills, level, accent_color):
     if level >= 2:
@@ -1975,25 +2037,23 @@ def render_tab_trophies(total_hrs, streak, unique_skills, level, accent_color):
         )
 
     st.subheader("🎁 Today's Milestone Reward")
-    new_reward = st.text_input(
+    if "reward_input" not in st.session_state:
+        st.session_state.reward_input = st.session_state.milestone_reward
+    st.text_input(
         "Your personal reward",
-        value=st.session_state.milestone_reward,
         key="reward_input",
         placeholder="e.g. Treat myself to coffee",
+        on_change=_save_reward,
     )
-    if new_reward != st.session_state.milestone_reward:
-        st.session_state.milestone_reward = new_reward
-        sync_config_to_github()
 
     today_iso = today_wib().isoformat()
     if st.session_state.milestone_claimed_date != today_iso:
-        if st.button(f"🎉 Claim: {st.session_state.milestone_reward}",
-                     use_container_width=True):
-            st.success("Claimed! Enjoy your reward. 🎊")
-            st.session_state.milestone_claimed_date = today_iso
-            st.balloons()
+        st.button(f"🎉 Claim: {st.session_state.milestone_reward}",
+                  width="stretch", on_click=_claim_reward)
     else:
         st.success("✅ Reward claimed for today — see you tomorrow!")
+    if st.session_state.pop("_celebrate", False):
+        st.balloons()
 
     st.divider()
     st.subheader("🏅 Achievements")
@@ -2061,20 +2121,19 @@ def render_tab_settings(all_skills: list):
             label_visibility="collapsed",
         )
     with col_btn:
-        add_clicked = st.button("➕ Add", use_container_width=True)
+        add_clicked = st.button("➕ Add", width="stretch")
 
     if add_clicked:
         stripped = new_skill.strip()
         if not stripped:
             st.warning("Enter a skill name first.")
-        elif stripped in custom:
+        elif stripped.lower() in (sk.lower() for sk in all_skills):
             st.warning(f"'{stripped}' already exists.")
         else:
             custom.append(stripped)
             st.session_state.custom_skills = custom
-            _invalidate_derived_cache()
             sync_config_to_github()
-            st.success(f"Added: {stripped}")
+            st.toast(f"Added: {stripped}")
             st.rerun()
 
     if custom:
@@ -2085,7 +2144,6 @@ def render_tab_settings(all_skills: list):
             if sc2.button("🗑️", key=f"del_{skill}", help=f"Remove {skill}"):
                 custom.remove(skill)
                 st.session_state.custom_skills = custom
-                _invalidate_derived_cache()
                 sync_config_to_github()
                 st.rerun()
     else:
@@ -2134,12 +2192,12 @@ def render_tab_settings(all_skills: list):
         )
     with nd:
         new_sched_mins = st.number_input(
-            "Min", min_value=5, max_value=300, value=30,
+            "Min", min_value=MIN_PLAN, max_value=MAX_PLAN, value=30,
             key="sched_new_mins",
             label_visibility="collapsed",
         )
     with ne:
-        if st.button("➕ Add", use_container_width=True, key="sched_add_btn"):
+        if st.button("➕ Add", width="stretch", key="sched_add_btn"):
             new_item = {
                 "id":      str(uuid.uuid4())[:8],
                 "name":    new_sched_name.strip(),
@@ -2182,8 +2240,8 @@ def render_tab_settings(all_skills: list):
                 ic1, ic2, ic3 = st.columns([6, 1, 1])
                 with ic1:
                     st.markdown(
-                        f"**{display}**  \n"
-                        f"<span style='font-size:0.78rem;opacity:0.65'>{sub_label}</span>",
+                        f"**{html.escape(display)}**  \n"
+                        f"<span style='font-size:0.78rem;opacity:0.65'>{html.escape(sub_label)}</span>",
                         unsafe_allow_html=True,
                     )
                 with ic2:
@@ -2212,7 +2270,7 @@ def render_tab_settings(all_skills: list):
                     if st.button(
                         f"📋 Copy → {copy_target[:3]}",
                         key=f"copy_day_{day_idx}",
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         target_idx     = SCHEDULE_DAYS.index(copy_target)
                         already_exists = [
@@ -2235,6 +2293,7 @@ def render_tab_settings(all_skills: list):
                                 "day":     target_idx,
                                 "skill":   src_item["skill"],
                                 "minutes": src_item["minutes"],
+                                "method":  src_item.get("method", ""),
                             }
                             schedule.append(new_copy)
                             already_exists.append((
@@ -2244,16 +2303,16 @@ def render_tab_settings(all_skills: list):
                             ))
                             copied_count += 1
 
-                        st.session_state.study_schedule = schedule
-                        sync_config_to_github()
                         if copied_count > 0:
+                            st.session_state.study_schedule = schedule
+                            sync_config_to_github()
                             st.toast(
                                 f"✅ {copied_count} session(s) copied to {copy_target}",
                                 icon="📋",
                             )
+                            st.rerun()
                         else:
                             st.info("All sessions already exist on that day — nothing copied.")
-                        st.rerun()
 
             st.markdown("")
 
@@ -2275,7 +2334,7 @@ def render_tab_settings(all_skills: list):
             })
         st.dataframe(
             pd.DataFrame(week_data),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -2284,115 +2343,27 @@ def render_tab_settings(all_skills: list):
 # ═══════════════════════════════════════════════════════════════
 def render_onboarding():
     st.title("🇬🇧 English Pro Elite")
-    st.markdown("### Welcome! Complete 3 quick steps to get started.")
+    if st.session_state.load_error:
+        st.error(f"Couldn't load your data from GitHub: {st.session_state.load_error}")
+    st.markdown("### Welcome! Complete 2 quick steps to get started.")
     has_token = bool(st.session_state.saved_token)
     has_repo  = bool(st.session_state.saved_repo)
     has_key   = bool(st.session_state.gemini_key)
     steps = [
-        ("1️⃣ GitHub Token",   has_token, "Paste your Personal Access Token in the **Connection** panel on the left."),
-        ("2️⃣ Repository",     has_repo,  "Enter your repo name (e.g. `username/english-tracker`)."),
-        ("3️⃣ Gemini API Key", has_key,   "Optional — add your key to unlock the AI coach feature."),
+        ("1️⃣ GitHub Token", has_token, "Paste your Personal Access Token in the <b>Connection</b> panel in the sidebar."),
+        ("2️⃣ Repository",   has_repo,  "Enter your repo name (e.g. <code>username/english-tracker</code>)."),
+        ("3️⃣ Gemini API Key (optional)", has_key, "Add your key to unlock the AI coach."),
     ]
-    completed = sum(1 for _, done, _ in steps if done)
-    st.markdown('<div class="onboarding-card">', unsafe_allow_html=True)
-    for label, done, hint in steps:
-        icon = "✅" if done else "⏳"
-        st.markdown(
-            f'<div class="onboarding-step">{icon} <strong>{label}</strong><br>'
-            f'<span style="font-size:0.88rem;opacity:0.8">{hint}</span></div>',
-            unsafe_allow_html=True,
-        )
-    st.markdown("</div>", unsafe_allow_html=True)
-    st.progress(completed / 3, text=f"Setup: {completed}/3 complete")
-    if completed == 3:
-        st.success("🎉 All set! Click **🔄 Refresh Application** in the sidebar to load your data.")
+    completed = int(has_token) + int(has_repo)
+    cards = "".join(
+        f'<div class="onboarding-step">{"✅" if done else "⏳"} <strong>{label}</strong><br>'
+        f'<span style="font-size:0.88rem;opacity:0.8">{hint}</span></div>'
+        for label, done, hint in steps
+    )
+    # One block: separate st.markdown calls can't wrap each other in a <div>
+    st.markdown(f'<div class="onboarding-card">{cards}</div>', unsafe_allow_html=True)
+    st.progress(completed / 2, text=f"Setup: {completed}/2 required steps")
+    if completed < 2:
+        st.info(f"👈 Complete **{2 - completed} more step(s)** in the sidebar to continue.")
     else:
-        st.info(f"👈 Complete **{3 - completed} more step(s)** in the sidebar to continue.")
-
-# ═══════════════════════════════════════════════════════════════
-# MAIN UI
-# ═══════════════════════════════════════════════════════════════
-if st.session_state.df is not None:
-    t_main = time.perf_counter()
-    df     = st.session_state.df
-
-    total_hrs, level, xp, streak = get_dashboard_stats(df)
-    all_skills, diet, this_week  = get_or_compute_derived(df)
-
-    unique_skills    = int(df["Skill"].nunique())
-    current_unlocked = evaluate_achievements(total_hrs, streak, unique_skills)
-    prev_set         = set(st.session_state.prev_achievements)
-    newly_unlocked   = current_unlocked - prev_set
-    if newly_unlocked and prev_set:
-        for _ach_id in newly_unlocked:
-            _ach = next((a for a in ACHIEVEMENTS if a["id"] == _ach_id), None)
-            if _ach:
-                st.balloons()
-                st.toast(f"{_ach['emoji']} Achievement Unlocked: **{_ach['title']}**!", icon="🏅")
-    st.session_state.prev_achievements = list(current_unlocked)
-
-    if level > st.session_state.prev_level > 0:
-        st.balloons()
-        st.toast(f"🚀 Level Up! You've reached **Level {level}**!", icon="🎉")
-    if st.session_state.prev_level == 0 or level > st.session_state.prev_level:
-        st.session_state.prev_level = level
-
-    today_ts   = _naive_ts(today_wib())
-    dates_norm = _naive_dates(df["Date"])
-    today_mins = float(df.loc[dates_norm >= today_ts, "Time Spent"].sum())
-
-    c_title, c_btn = st.columns([3, 1])
-    with c_title:
-        st.title("🇬🇧 English Pro Elite")
-    with c_btn:
-        if st.button("➕ Log Time", type="primary", use_container_width=True):
-            log_session_dialog(all_skills)
-
-    render_metrics(total_hrs, level, xp, this_week, streak)
-    render_schedule_widget(all_skills)
-    render_ai_coach(diet.to_dict(), all_skills, streak=streak, level=level, this_week=this_week)
-
-    if st.session_state.zen_mode:
-        st.markdown(
-            "<style>[data-testid='stSidebar']{display:none;} header{display:none;}</style>",
-            unsafe_allow_html=True,
-        )
-        if st.button("❌ Exit Zen"):
-            st.session_state.zen_mode = False
-            st.rerun()
-        st.plotly_chart(
-            build_area_chart(df, st.session_state.accent_color, "Learning Curve"),
-            use_container_width=True,
-        )
-    else:
-        tab_dash, tab_history, tab_trophy, tab_settings, tab_chat = st.tabs([
-            "📈 Dashboard", "📝 History", "🏆 Trophies", "⚙️ Settings", "💬 Chat",
-        ])
-        with tab_dash:
-            render_tab_dashboard(
-                df, diet, st.session_state.accent_color,
-                today_mins, st.session_state.daily_goal_mins,
-            )
-        with tab_history:
-            render_tab_history(all_skills)
-        with tab_trophy:
-            render_tab_trophies(
-                total_hrs, streak, unique_skills,
-                level, st.session_state.accent_color,
-            )
-        with tab_settings:
-            render_tab_settings(all_skills)
-        with tab_chat:
-            render_ai_chat(
-                diet_dict=diet.to_dict(),
-                streak=streak,
-                level=level,
-                this_week=this_week,
-                today_mins=today_mins,
-                all_skills=all_skills,
-            )
-
-    perf_log("full_main_render", t_main)
-
-else:
-    render_onboarding()
+        st.info("Check the 
