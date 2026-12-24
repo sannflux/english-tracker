@@ -11,13 +11,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "a55f94c7",
-            "name": "",
-            "day": 0,
-            "skill": "Speaking",
-            "minutes": 10
-        },
-        {
             "id": "fc18ff88",
             "name": "",
             "day": 1,
