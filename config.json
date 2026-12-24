@@ -11,13 +11,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "bff815d3",
-            "name": "",
-            "day": 2,
-            "skill": "Writing",
-            "minutes": 10
-        },
-        {
             "id": "a991d25d",
             "name": "",
             "day": 3,
