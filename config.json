@@ -30,6 +30,13 @@
             "day": 0,
             "skill": "Speaking",
             "minutes": 10
+        },
+        {
+            "id": "1825308c",
+            "name": "",
+            "day": 0,
+            "skill": "Grammar",
+            "minutes": 10
         }
     ]
 }
