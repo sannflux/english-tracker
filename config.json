@@ -13,13 +13,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "fbf5bb6c",
-            "name": "",
-            "day": 2,
-            "skill": "Reading",
-            "minutes": 20
-        },
-        {
             "id": "bff815d3",
             "name": "",
             "day": 2,
