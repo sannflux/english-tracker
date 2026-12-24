@@ -79,6 +79,41 @@
             "day": 1,
             "skill": "Writing",
             "minutes": 5
+        },
+        {
+            "id": "bdb31833",
+            "name": "",
+            "day": 3,
+            "skill": "Reading",
+            "minutes": 15
+        },
+        {
+            "id": "05581d5e",
+            "name": "",
+            "day": 3,
+            "skill": "Shadowing",
+            "minutes": 5
+        },
+        {
+            "id": "7f421bf2",
+            "name": "",
+            "day": 3,
+            "skill": "Speaking",
+            "minutes": 10
+        },
+        {
+            "id": "db6072d0",
+            "name": "",
+            "day": 3,
+            "skill": "Grammar",
+            "minutes": 10
+        },
+        {
+            "id": "7c36cd71",
+            "name": "",
+            "day": 3,
+            "skill": "Writing",
+            "minutes": 5
         }
     ]
 }
