@@ -13,13 +13,6 @@
     "mobile_mode": false,
     "study_schedule": [
         {
-            "id": "be12b90a",
-            "name": "",
-            "day": 3,
-            "skill": "Vocabulary",
-            "minutes": 10
-        },
-        {
             "id": "0bcbb3aa",
             "name": "",
             "day": 4,
