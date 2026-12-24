@@ -16,6 +16,13 @@
             "day": 0,
             "skill": "Reading",
             "minutes": 15
+        },
+        {
+            "id": "b852dfd1",
+            "name": "",
+            "day": 0,
+            "skill": "Shadowing",
+            "minutes": 5
         }
     ]
 }
