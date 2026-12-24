@@ -23,6 +23,13 @@
             "day": 0,
             "skill": "Shadowing",
             "minutes": 5
+        },
+        {
+            "id": "fc5f1a4c",
+            "name": "",
+            "day": 0,
+            "skill": "Speaking",
+            "minutes": 10
         }
     ]
 }
