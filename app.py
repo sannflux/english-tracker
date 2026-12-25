@@ -832,6 +832,20 @@ def _get_schedule_done_from_data(today_items: list, today_date) -> set:
 # ═══════════════════════════════════════════════════════════════
 # EDIT SCHEDULE DIALOG
 # ═══════════════════════════════════════════════════════════════
+def _session_key(item: dict) -> tuple:
+    """Sessions with the same key are "the same schedule" repeated on other days."""
+    return (item.get("skill"), item.get("minutes"),
+            str(item.get("name") or "").strip().lower())
+
+def _session_label(item: dict) -> str:
+    name  = str(item.get("name") or "").strip()
+    label = f"{SCHEDULE_DAYS[item['day']][:3]} · {item['minutes']} min"
+    return f"{label} · {name}" if name else label
+
+def _override_key(item: dict) -> str:
+    # Planned minutes are part of the key, so editing the plan resets today's override
+    return f"sched_override_{item.get('id', '')}_{item.get('minutes', 30)}"
+
 @st.dialog("✏️ Edit Schedule Item")
 def edit_schedule_dialog(item_id: str, all_skills: list):
     schedule = st.session_state.study_schedule
@@ -874,20 +888,50 @@ def edit_schedule_dialog(item_id: str, all_skills: list):
         key=f"edit_sched_mins_{item_id}",
     )
 
+    # Other days that can follow this edit: identical sessions are pre-selected
+    same_skill = {
+        s["id"]: s
+        for s in sorted(schedule, key=lambda s: s["day"])
+        if s["id"] != item_id and s.get("skill") == item.get("skill")
+    }
+    also_ids = []
+    if same_skill:
+        also_ids = st.multiselect(
+            "🔁 Also change these days",
+            list(same_skill),
+            default=[i for i, s in same_skill.items()
+                     if _session_key(s) == _session_key(item)],
+            format_func=lambda i: _session_label(same_skill[i]),
+            key=f"edit_sched_also_{item_id}",
+            help="Skill, minutes and name changes are copied to these. "
+                 "A new day applies only to the session you're editing.",
+        )
+
     cs, cc = st.columns(2)
     with cs:
         if st.button("💾 Save", type="primary", width="stretch"):
+            # Copy only what was actually changed, so other differences survive
+            changes = {
+                field: new
+                for field, old, new in (
+                    ("name",    current_name,  new_name.strip()),
+                    ("skill",   current_skill, new_skill),
+                    ("minutes", current_mins,  int(new_mins)),
+                )
+                if new != old
+            }
+            if "skill" in changes:
+                changes["method"] = ""   # that activity text was for the old skill
+            targets = {item_id, *(also_ids if changes else [])}
             for s in schedule:
-                if s.get("id") == item_id:
-                    s["name"]    = new_name.strip()
-                    s["day"]     = SCHEDULE_DAYS.index(new_day)
-                    s["skill"]   = new_skill
-                    s["minutes"] = int(new_mins)
-                    break
+                if s.get("id") in targets:
+                    s.update(changes)
+            item["day"] = SCHEDULE_DAYS.index(new_day)
             st.session_state.study_schedule = schedule
             sync_config_to_github()
             display = new_name.strip() or add_emoji(new_skill)
-            st.toast(f"✅ Updated: {display} on {new_day}", icon="📅")
+            where   = (f"{len(targets)} sessions" if len(targets) > 1 else new_day)
+            st.toast(f"✅ Updated: {display} · {where}", icon="📅")
             st.rerun()
     with cc:
         if st.button("Cancel", width="stretch"):
@@ -1605,7 +1649,7 @@ def _log_scheduled_sessions(items: list):
         {
             "Date":       today,
             "Skill":      item.get("skill", "General"),
-            "Time Spent": int(st.session_state.get(f"sched_override_{item['id']}",
+            "Time Spent": int(st.session_state.get(_override_key(item),
                                                    item.get("minutes", 30))),
             "Notes":      f"📅 Auto-logged: {item['id']}",
         }
@@ -1677,7 +1721,7 @@ def render_schedule_widget(all_skills: list):
                         min_value=1,
                         max_value=600,
                         value=plan_mins,
-                        key=f"sched_override_{item_id}",
+                        key=_override_key(item),
                         label_visibility="collapsed",
                         help=f"Planned: {plan_mins} min — override for today only",
                     )
