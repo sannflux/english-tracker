@@ -3,6 +3,8 @@ import pandas as pd
 from github import Github, Auth, GithubException, UnknownObjectException
 from datetime import datetime, timedelta, timezone, date
 import io
+import copy
+import hmac
 import plotly.express as px
 import plotly.graph_objects as go
 import numpy as np
@@ -51,11 +53,11 @@ st.set_page_config(page_title="English Pro Elite", layout="wide", page_icon="�
 
 CRED_FILE       = "credentials.json"
 AI_MIN_INTERVAL = 12
-AI_DAILY_CAP    = 18
 SCHEMA_VERSION  = "v1"
 DATA_FILE       = "data.csv"
-# Tried in order; the next one is used if a model is not available to your API key.
-GEMINI_MODELS   = ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite")
+GEMINI_MODEL    = "gemini-3.5-flash-lite"
+RECENT_DAYS     = 30            # the AI coach judges skills by this many days
+BASE_SKILLS     = ["Listening", "Speaking", "Reading", "Writing", "Grammar", "Vocabulary"]
 MIN_PLAN, MAX_PLAN = 5, 300   # minutes per scheduled session
 
 THEMES = {
@@ -76,8 +78,6 @@ CONFIG_MAP = {
     "milestone_claimed_date": "milestone_claimed_date",
     "last_monthly_review":    "last_monthly_review",
     "custom_skills":          "custom_skills",
-    "eco_mode":               "eco_mode",
-    "ai_daily_cap_setting":   "ai_daily_cap_setting",
     "mobile_mode":            "mobile_mode",
     "study_schedule":         "study_schedule",
 }
@@ -111,6 +111,34 @@ ACHIEVEMENTS = [
     {"id": "level_5",       "emoji": "🚀", "title": "Level 5",        "desc": "Reach Level 5 (200h total)",   "check": lambda h, s, sk: h >= 200},
     {"id": "dedicated",     "emoji": "🦉", "title": "Dedicated",      "desc": "Study 500+ total minutes",     "check": lambda h, s, sk: h >= 500 / 60},
 ]
+
+# ═══════════════════════════════════════════════════════════════
+# PASSWORD — set APP_PASSWORD in Secrets to lock the app
+# ═══════════════════════════════════════════════════════════════
+def app_password() -> str:
+    try:
+        return str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:  # no secrets file
+        return ""
+
+def require_password():
+    """Stop here, before any data is loaded, until the password is typed."""
+    password = app_password()
+    if not password or st.session_state.get("unlocked"):
+        return
+    st.title("🇬🇧 English Pro Elite")
+    with st.form("login"):
+        typed = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Open", type="primary")
+    if submitted:
+        if hmac.compare_digest(typed.encode(), password.encode()):
+            st.session_state.unlocked = True
+            st.rerun()
+        time.sleep(2)  # slows down guessing
+        st.error("Wrong password.")
+    st.stop()
+
+require_password()
 
 # ═══════════════════════════════════════════════════════════════
 # CREDENTIALS
@@ -298,25 +326,23 @@ _DEFAULTS = {
     "milestone_reward": "Treat myself to coffee",
     "milestone_claimed_date": "",
     "last_ai_rec": "", "last_ai_response": {}, "last_ai_time": None,
-    "ai_calls_today": 0, "ai_call_date": "",
-    "ai_history": [], "last_diet_hash": "", "last_diet_snapshot": {},
+    "ai_history": [], "last_diet_hash": "",
     "ai_target_skill": "All Skills", "last_monthly_review": "",
     "debug_perf": False, "accent_color": "#00CC96",
     "custom_skills": [],
-    "eco_mode": False, "ai_daily_cap_setting": AI_DAILY_CAP,
     "mobile_mode": False, "prev_achievements": None,
     "loaded_source": None, "config_loaded": False, "load_error": "",
     "editor_version": 0,
     "study_schedule": [],
+    "config_base": {},          # settings as last read/saved, to tell what this tab changed
     "log_rows": None,
     "ai_chat_history": [],
     "edit_schedule_id": None,
 }
 # Streamlit drops a widget's state when the widget isn't drawn (e.g. the Settings
 # tab in Zen Mode). Re-assigning it keeps the value.
-for k in ("ai_daily_cap_setting", "eco_mode", "mobile_mode"):
-    if k in st.session_state:
-        st.session_state[k] = st.session_state[k]
+if "mobile_mode" in st.session_state:
+    st.session_state.mobile_mode = st.session_state.mobile_mode
 
 for k, v in _DEFAULTS.items():
     if k not in st.session_state:
@@ -402,32 +428,80 @@ def load_config_from_github(token, repo_name, file_path="config.json"):
         return {}
     return json.loads(cont.decoded_content.decode("utf-8-sig"))
 
-def save_config_to_github(token, repo_name, config_dict, file_path="config.json"):
-    try:
-        repo        = get_gh_client(token).get_repo(repo_name)
-        content_str = json.dumps(config_dict, indent=4)
-        try:
-            cont = repo.get_contents(file_path)
-        except UnknownObjectException:
-            repo.create_file(file_path, "Init Settings", content_str)
-        else:
-            repo.update_file(file_path, "Update Settings", content_str, cont.sha)
-        load_config_from_github.clear()   # otherwise a new session reads the old settings
-    except Exception as e:
-        st.toast(f"Config Save Error: {e}", icon="⚠️")
-
 def _current_source() -> tuple:
     return (st.session_state.saved_repo.strip(), st.session_state.saved_token.strip())
 
+def _current_config() -> dict:
+    return {cfg: copy.deepcopy(st.session_state[key]) for cfg, key in CONFIG_MAP.items()}
+
+def _merge_sessions(base: list, local: list, remote: list) -> list:
+    """Three-way merge of the schedule, session by session (matched on id)."""
+    before = {s["id"]: s for s in base}
+    mine   = {s["id"]: s for s in local}
+    merged = []
+    for item in remote:
+        sid = item["id"]
+        if sid in before and sid not in mine:
+            continue                                  # deleted in this tab
+        changed_here = sid in mine and mine[sid] != before.get(sid)
+        merged.append(mine[sid] if changed_here else item)
+    remote_ids = {s["id"] for s in remote}
+    merged += [s for s in local if s["id"] not in remote_ids and s != before.get(s["id"])]
+    return merged
+
+def _merge_config(base: dict, local: dict, remote: dict) -> dict:
+    merged = dict(remote)
+    for key, value in local.items():
+        if key == "study_schedule":
+            merged[key] = _merge_sessions(base.get(key) or [], value,
+                                          _clean_schedule(remote.get(key)))
+        elif key == "custom_skills":
+            before, theirs = base.get(key) or [], remote.get(key) or []
+            merged[key] = ([x for x in theirs if x in value or x not in before]
+                           + [x for x in value if x not in before and x not in theirs])
+        elif value != base.get(key) or key not in remote:
+            merged[key] = value
+    for retired in ("eco_mode", "ai_daily_cap_setting"):
+        merged.pop(retired, None)
+    return merged
+
 def sync_config_to_github():
+    """Save what this tab changed; settings changed on other devices are kept."""
     # Never write before the remote config has been read: defaults would erase it.
     if not st.session_state.config_loaded or st.session_state.loaded_source != _current_source():
         return
     repo_name, token = _current_source()
-    save_config_to_github(
-        token, repo_name,
-        {cfg_key: st.session_state[ss_key] for cfg_key, ss_key in CONFIG_MAP.items()},
-    )
+    base, local = st.session_state.config_base, _current_config()
+    try:
+        repo = get_gh_client(token).get_repo(repo_name)
+        for attempt in range(3):
+            try:
+                cont = repo.get_contents("config.json")
+            except UnknownObjectException:
+                cont = None
+            remote = json.loads(cont.decoded_content.decode("utf-8-sig")) if cont else {}
+            merged = _merge_config(base, local, remote)
+            text   = json.dumps(merged, indent=4)
+            try:
+                if cont is None:
+                    repo.create_file("config.json", "Init Settings", text)
+                else:
+                    repo.update_file("config.json", "Update Settings", text, cont.sha)
+                break
+            except GithubException as e:
+                if e.status not in (409, 422) or attempt == 2:
+                    raise
+                time.sleep(0.5)
+    except Exception as e:
+        st.toast(f"Config Save Error: {e}", icon="⚠️")
+        return
+    load_config_from_github.clear()   # otherwise a new session reads the old settings
+    # Show other devices' changes. Only keys without a widget can be set at this point.
+    for key in ("study_schedule", "custom_skills", "milestone_reward",
+                "milestone_claimed_date", "last_monthly_review"):
+        if key in merged:
+            st.session_state[CONFIG_MAP[key]] = copy.deepcopy(merged[key])
+    st.session_state.config_base = _current_config()
 
 def _write_log(df: pd.DataFrame, sha):
     repo_name, token = _current_source()
@@ -503,7 +577,8 @@ def _clean_schedule(items) -> list:
         try:
             clean.append({
                 **item,
-                "id":      str(item.get("id") or uuid.uuid4().hex[:8]),
+                "id":      str(item.get("id") or hashlib.md5(
+                               json.dumps(item, sort_keys=True).encode()).hexdigest()[:8]),
                 "day":     int(item.get("day", 0)) % 7,
                 "skill":   str(item.get("skill") or "Listening"),
                 "minutes": max(1, min(600, int(item.get("minutes", 30)))),
@@ -518,7 +593,6 @@ def _apply_remote_config(cfg: dict):
     ss = st.session_state
     ss.weekly_goal          = max(1,  min(40,  int(ss.weekly_goal)))
     ss.daily_goal_mins      = max(10, min(300, int(ss.daily_goal_mins)))
-    ss.ai_daily_cap_setting = max(1,  min(AI_DAILY_CAP, int(ss.ai_daily_cap_setting)))
     if ss.theme_selector not in THEMES:
         ss.theme_selector = "Emerald City"
     ss.study_schedule = _clean_schedule(ss.study_schedule)
@@ -541,6 +615,7 @@ if st.session_state.df is None and all(_current_source()):
         st.session_state.editor_version += 1
         try:
             _apply_remote_config(load_config_from_github(_token, _repo_name))
+            st.session_state.config_base   = _current_config()
             st.session_state.config_loaded = True
         except Exception as e:
             st.session_state.config_loaded = False
@@ -592,10 +667,9 @@ def get_dashboard_stats(df: pd.DataFrame):
 # DERIVED STATE
 # ═══════════════════════════════════════════════════════════════
 def compute_derived(df: pd.DataFrame):
-    base_skills = ["Listening", "Speaking", "Reading", "Writing", "Grammar", "Vocabulary"]
     extra       = pd.unique(df["Skill"].dropna().values).tolist()
     custom      = st.session_state.get("custom_skills", [])
-    all_skills  = list(dict.fromkeys(base_skills + extra + custom))
+    all_skills  = list(dict.fromkeys(BASE_SKILLS + extra + custom))
 
     diet = df.groupby("Skill")["Time Spent"].sum()
 
@@ -605,6 +679,32 @@ def compute_derived(df: pd.DataFrame):
     in_week    = (dates_col >= week_start) & (dates_col <= _naive_ts(today))
     this_week  = float(df.loc[in_week, "Time Spent"].sum()) / 60
     return all_skills, diet, this_week
+
+def recent_skill_totals(df: pd.DataFrame) -> dict:
+    """
+    Minutes in the last RECENT_DAYS days for the skills in use now: the six
+    defaults, custom and scheduled skills, and anything logged in that window.
+    Old labels that are no longer used are left out.
+    """
+    today  = today_wib()
+    dates  = _naive_dates(df["Date"]).dt.normalize()
+    window = df[(dates >= _naive_ts(today - timedelta(days=RECENT_DAYS - 1)))
+                & (dates <= _naive_ts(today))]
+    minutes = window.groupby("Skill")["Time Spent"].sum()
+    names = dict.fromkeys(
+        BASE_SKILLS
+        + list(st.session_state.custom_skills or [])
+        + [s["skill"] for s in st.session_state.study_schedule]
+        + list(minutes.index)
+    )
+    return {name: int(round(minutes.get(name, 0))) for name in names}
+
+def weakest_skills(totals: dict) -> str:
+    """Every skill tied for the fewest minutes."""
+    if not totals:
+        return "General"
+    low = min(totals.values())
+    return ", ".join(name for name, mins in totals.items() if mins == low)
 
 # ═══════════════════════════════════════════════════════════════
 # PLOTLY CHARTS
@@ -700,33 +800,12 @@ def _diet_hash(diet_dict: dict) -> str:
     return hashlib.md5(json.dumps(diet_dict, sort_keys=True).encode()).hexdigest()
 
 def _check_ai_rate_limit() -> tuple:
-    now       = now_wib()
-    today_str = now.date().isoformat()
-    cap       = int(st.session_state.get("ai_daily_cap_setting", AI_DAILY_CAP))
-    if st.session_state.ai_call_date != today_str:
-        st.session_state.ai_call_date   = today_str
-        st.session_state.ai_calls_today = 0
-    if st.session_state.ai_calls_today >= cap:
-        midnight  = datetime.combine(now.date() + timedelta(days=1),
-                                     datetime.min.time(), tzinfo=_WIB)
-        secs_left = int((midnight - now).total_seconds())
-        return False, f"Daily limit ({cap}/day). Resets in {secs_left//3600}h {(secs_left%3600)//60}m.", 0.0
     last = st.session_state.last_ai_time
     if last:
-        last_aware = last if last.tzinfo else last.replace(tzinfo=_WIB)
-        elapsed    = (now - last_aware).total_seconds()
-        if elapsed < AI_MIN_INTERVAL:
-            wait = AI_MIN_INTERVAL - elapsed
+        wait = AI_MIN_INTERVAL - (now_wib() - last).total_seconds()
+        if wait > 0:
             return False, f"Cooling down — ready in {wait:.0f}s.", float(wait)
     return True, "", 0.0
-
-def _eco_changed(diet_dict: dict, threshold_pct: float = 5.0) -> bool:
-    old   = st.session_state.get("last_diet_snapshot", {})
-    if not old:
-        return True
-    total = sum(diet_dict.values()) or 1
-    delta = sum(abs(diet_dict.get(k, 0) - old.get(k, 0)) for k in set(diet_dict) | set(old))
-    return (delta / total * 100) >= threshold_pct
 
 def _strip_fences(text: str) -> str:
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip()).strip()
@@ -741,25 +820,16 @@ def _parse_ai_json(text: str) -> dict:
     return {"tip": text.strip(), "exercise": "", "resource": ""}
 
 def _generate(api_key: str, prompt: str, json_mode: bool = False) -> str:
-    """One Gemini call, with model fallback and rate-limit bookkeeping."""
+    """One Gemini call."""
     client = genai.Client(api_key=api_key)
     config = (genai_types.GenerateContentConfig(response_mime_type="application/json")
               if json_mode else None)
     st.session_state.last_ai_time = now_wib()   # failed calls also start the cooldown
-    for i, model_name in enumerate(GEMINI_MODELS):
-        try:
-            response = client.models.generate_content(
-                model=model_name, contents=prompt, config=config)
-            break
-        except Exception as e:
-            unavailable = (getattr(e, "code", None) == 404
-                           or "no longer available" in str(e).lower())
-            if not unavailable or i == len(GEMINI_MODELS) - 1:
-                raise
+    response = client.models.generate_content(
+        model=GEMINI_MODEL, contents=prompt, config=config)
     text = (response.text or "").strip()
     if not text:
         raise RuntimeError("Gemini returned an empty response.")
-    st.session_state.ai_calls_today += 1
     return text
 
 # ═══════════════════════════════════════════════════════════════
@@ -774,8 +844,8 @@ def get_ai_recommendation(api_key, skill_totals, target_skill="All Skills",
                 "error": True}
     try:
         compact = json.dumps(skill_totals, separators=(",", ":"))
-        weakest = min(skill_totals, key=skill_totals.get) if skill_totals else "General"
-        ctx_parts = [f"Skills(mins):{compact}"]
+        weakest = weakest_skills(skill_totals)
+        ctx_parts = [f"SkillMinutesInLast{RECENT_DAYS}Days:{compact}"]
         if level > 1:     ctx_parts.append(f"Level:{level}")
         if streak > 0:    ctx_parts.append(f"Streak:{streak}d")
         if this_week > 0: ctx_parts.append(f"ThisWeek:{this_week:.1f}/{weekly_goal}h")
@@ -940,16 +1010,10 @@ def edit_schedule_dialog(item_id: str, all_skills: list):
 # ═══════════════════════════════════════════════════════════════
 # AI CHAT TRACKER CONTEXT BUILDER
 # ═══════════════════════════════════════════════════════════════
-def _build_tracker_context(diet_dict: dict, streak: int, level: int,
+def _build_tracker_context(recent: dict, total_hrs: float, streak: int, level: int,
                             this_week: float, weekly_goal: float,
                             today_mins: float, daily_goal_mins: int) -> str:
-    total_mins  = sum(diet_dict.values())
-    total_hrs   = total_mins / 60
     xp_pct      = int((total_hrs % 50) / 50 * 100)
-    top_skills  = sorted(diet_dict.items(), key=lambda x: x[1], reverse=True)[:3]
-    top_str     = ", ".join(f"{k}={v}m" for k, v in top_skills) if top_skills else "none"
-    weakest     = min(diet_dict, key=diet_dict.get) if diet_dict else "unknown"
-    weak_mins   = diet_dict.get(weakest, 0)
     hrs_to_next = 50 - (total_hrs % 50)
 
     lines = [
@@ -958,9 +1022,9 @@ def _build_tracker_context(diet_dict: dict, streak: int, level: int,
         f"• Streak: {streak} days",
         f"• This week: {this_week:.1f}/{weekly_goal}h",
         f"• Today: {today_mins:.0f}/{daily_goal_mins} min",
-        f"• Top skills: {top_str}",
-        f"• Weakest skill: {weakest} ({weak_mins}m total)",
-        f"• Full breakdown (mins): {json.dumps(diet_dict, separators=(',', ':'))}",
+        f"• Minutes per skill in the last {RECENT_DAYS} days: "
+        f"{json.dumps(recent, separators=(',', ':'))}",
+        f"• Weakest skill(s) in the last {RECENT_DAYS} days: {weakest_skills(recent)}",
     ]
     return "\n".join(lines)
 
@@ -1156,7 +1220,7 @@ def _build_schedule_ai_prompt(
         f"or a different number of days\n"
         f"- Each active day gets EXACTLY {requested_sessions} session(s) — no more, no fewer\n"
         f"- Do NOT put the same skill twice on the same day\n"
-        f"- Prioritise the weakest skill overall but spread all skills across the week\n"
+        f"- Prioritise the weakest skill(s) but spread the skills across the week\n"
         f"- {minutes_note}\n"
         f"- Only use skill names from the valid list above\n"
         "- Every session MUST include a \"method\" field: a clear 1-2 sentence activity "
@@ -1404,7 +1468,7 @@ def _clear_chat():
     st.session_state.ai_chat_history = []
 
 @st.fragment
-def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
+def render_ai_chat(diet_dict: dict, total_hrs: float = 0.0, streak: int = 0, level: int = 1,
                    this_week: float = 0.0, today_mins: float = 0.0,
                    all_skills: list = None):
     _all_skills = all_skills or []
@@ -1447,7 +1511,7 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
                 _render_schedule_cards(msg["schedule_data"], _all_skills, msg_idx)
 
     if user_input:
-        _answer_chat(user_input, diet_dict, streak, level, this_week,
+        _answer_chat(user_input, diet_dict, total_hrs, streak, level, this_week,
                      today_mins, _all_skills)
 
     # ── Suggestion chips (shown only on empty history) ────────
@@ -1475,9 +1539,10 @@ def render_ai_chat(diet_dict: dict, streak: int = 0, level: int = 1,
     )
 
 
-def _answer_chat(user_input, diet_dict, streak, level, this_week, today_mins, _all_skills):
+def _answer_chat(user_input, diet_dict, total_hrs, streak, level, this_week, today_mins,
+                 _all_skills):
     tracker_ctx = _build_tracker_context(
-        diet_dict, streak, level, this_week,
+        diet_dict, total_hrs, streak, level, this_week,
         float(st.session_state.weekly_goal),
         today_mins, int(st.session_state.daily_goal_mins),
     )
@@ -1765,6 +1830,8 @@ with st.sidebar:
     if using_secrets:
         # Never put secrets into input widgets: their value is sent to the browser
         st.success("Credentials loaded from secrets.")
+        if not app_password():
+            st.warning("No APP_PASSWORD in Secrets: anyone with the link can edit your data.")
     else:
         st.text_input("GitHub Token",   type="password", key="saved_token")
         st.text_input("Repo",                            key="saved_repo")
@@ -1789,34 +1856,6 @@ with st.sidebar:
     st.checkbox("🧘 Zen Mode",         key="zen_mode")
     st.checkbox("🔄 Auto AI Coach",    key="ask_ai_auto",     on_change=sync_config_to_github)
 
-    st.divider()
-
-    _today_str    = today_wib().isoformat()
-    _cap          = int(st.session_state.get("ai_daily_cap_setting", AI_DAILY_CAP))
-    display_calls = (st.session_state.ai_calls_today
-                     if st.session_state.ai_call_date == _today_str else 0)
-    _ratio        = display_calls / _cap if _cap > 0 else 0
-    _gauge_color, _gauge_icon = (
-        ("#00CC96", "🟢") if _ratio < 0.5 else
-        ("#FFA500", "🟡") if _ratio < 0.85 else
-        ("#FF4B4B", "🔴")
-    )
-    st.markdown(f"**{_gauge_icon} AI Budget: {display_calls} / {_cap}**")
-    st.markdown(f"""
-    <div style="background:rgba(255,255,255,0.12);border-radius:999px;
-                height:10px;overflow:hidden;margin-bottom:4px">
-      <div style="width:{min(_ratio * 100, 100):.0f}%;height:100%;
-                  background:{_gauge_color};border-radius:999px;
-                  transition:width 0.4s ease"></div>
-    </div>""", unsafe_allow_html=True)
-
-    _now_sb      = now_wib()
-    _midnight_sb = datetime.combine(_now_sb.date() + timedelta(days=1),
-                                    datetime.min.time(), tzinfo=_WIB)
-    _sl = int((_midnight_sb - _now_sb).total_seconds())
-    st.caption(f"⏰ Resets in {_sl // 3600}h {(_sl % 3600) // 60}m (WIB)")
-    if display_calls >= _cap:
-        st.warning("Daily AI limit reached.")
     st.checkbox("🛠 Debug Timings", key="debug_perf")
 
 # ═══════════════════════════════════════════════════════════════
@@ -1868,8 +1907,7 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
             this_week=this_week, monthly_review=monthly_review,
         )
         # Remember the attempt even if it failed, so Auto mode doesn't retry in a loop
-        st.session_state.last_diet_hash     = _diet_hash(diet_dict)
-        st.session_state.last_diet_snapshot = dict(diet_dict)
+        st.session_state.last_diet_hash = _diet_hash(diet_dict)
         if resp.get("error"):
             return resp["tip"]          # don't store errors or lock the monthly review
         st.session_state.last_ai_response = resp
@@ -1932,10 +1970,7 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
             st.toast(f"⏳ {reason}", icon="🚦")
             _show_cooldown(wait_secs, reason)
     elif st.session_state.ask_ai_auto and st.session_state.gemini_key:
-        data_changed = _diet_hash(diet_dict) != st.session_state.last_diet_hash
-        if st.session_state.get("eco_mode", False):
-            data_changed = data_changed and _eco_changed(diet_dict)
-        if data_changed:
+        if _diet_hash(diet_dict) != st.session_state.last_diet_hash:
             allowed, reason, wait_secs = _check_ai_rate_limit()
             if allowed:
                 _run_ai("🤖 Coach is thinking...")
@@ -1950,9 +1985,6 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
         tip        = _safe("tip")
         exercise   = _safe("exercise")
         resource   = _safe("resource")
-        # Read after any call above, so the counter isn't one behind
-        display_calls = st.session_state.ai_calls_today
-        _cap_local    = int(st.session_state.ai_daily_cap_setting)
         is_monthly = (st.session_state.ai_history[0].get("monthly", False)
                       if st.session_state.ai_history else False)
         with st.expander(
@@ -1978,10 +2010,7 @@ def render_ai_coach(diet_dict, all_skills, streak=0, level=1, this_week=0.0):
                     unsafe_allow_html=True,
                 )
             if st.session_state.last_ai_time:
-                st.caption(
-                    f"🕐 {st.session_state.last_ai_time.strftime('%H:%M:%S')}"
-                    f"  ·  Calls today: {display_calls}/{_cap_local}"
-                )
+                st.caption(f"🕐 {st.session_state.last_ai_time.strftime('%H:%M:%S')}")
     elif st.session_state.last_ai_rec:
         with st.expander("💡 Coach's Insight", expanded=True):
             st.write(st.session_state.last_ai_rec)
@@ -2147,22 +2176,6 @@ def render_tab_trophies(total_hrs, streak, unique_skills, level, accent_color):
 # ═══════════════════════════════════════════════════════════════
 @st.fragment
 def render_tab_settings(all_skills: list):
-    st.subheader("🤖 AI Budget")
-    st.slider(
-        "Daily AI Call Limit", min_value=1, max_value=AI_DAILY_CAP,
-        key="ai_daily_cap_setting",
-        help=f"Hard ceiling is {AI_DAILY_CAP}/day (Gemini Free Tier).",
-        on_change=sync_config_to_github,
-    )
-    st.toggle(
-        "🌿 Eco Mode — only call AI when skill data changes by 5%+",
-        key="eco_mode", on_change=sync_config_to_github,
-    )
-    if st.session_state.eco_mode:
-        st.caption("Eco Mode ON · Skips calls when skill totals haven't shifted meaningfully.")
-
-    st.divider()
-
     st.subheader("📱 Layout")
     st.toggle(
         "📱 Mobile-Friendly Layout (single column)",
@@ -2442,8 +2455,9 @@ if st.session_state.df is not None:
 
     total_hrs, level, xp, streak = get_dashboard_stats(df)
     all_skills, diet, this_week  = compute_derived(df)
-    # Include never-studied skills (0 min), so the AI can see the real weakest one
-    skill_totals = {s: int(round(diet.get(s, 0))) for s in all_skills}
+    # The AI coach looks at current skills over the last 30 days (0 min included)
+    skill_totals = recent_skill_totals(df)
+    coach_skills = list(skill_totals)
 
     unique_skills    = int(df["Skill"].nunique())
     current_unlocked = evaluate_achievements(total_hrs, streak, unique_skills)
@@ -2477,7 +2491,7 @@ if st.session_state.df is not None:
 
     render_metrics(total_hrs, level, xp, this_week, streak)
     render_schedule_widget(all_skills)
-    render_ai_coach(skill_totals, all_skills, streak=streak, level=level, this_week=this_week)
+    render_ai_coach(skill_totals, coach_skills, streak=streak, level=level, this_week=this_week)
 
     if st.session_state.zen_mode:
         st.markdown(
@@ -2513,11 +2527,12 @@ if st.session_state.df is not None:
         with tab_chat:
             render_ai_chat(
                 diet_dict=skill_totals,
+                total_hrs=total_hrs,
                 streak=streak,
                 level=level,
                 this_week=this_week,
                 today_mins=today_mins,
-                all_skills=all_skills,
+                all_skills=coach_skills,
             )
 
     perf_log("full_main_render", t_main)
