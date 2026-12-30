@@ -8,8 +8,6 @@
     "milestone_claimed_date": "",
     "last_monthly_review": "",
     "custom_skills": [],
-    "eco_mode": true,
-    "ai_daily_cap_setting": 4,
     "mobile_mode": false,
     "study_schedule": [
         {
@@ -45,7 +43,7 @@
             "name": "",
             "day": 0,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "6811160e",
@@ -80,7 +78,7 @@
             "name": "",
             "day": 1,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "bdb31833",
@@ -115,7 +113,7 @@
             "name": "",
             "day": 3,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "e982ff70",
@@ -150,7 +148,7 @@
             "name": "",
             "day": 2,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "c6d1692a",
@@ -185,7 +183,7 @@
             "name": "",
             "day": 4,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "40023e75",
@@ -220,7 +218,7 @@
             "name": "",
             "day": 5,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         },
         {
             "id": "82811396",
@@ -255,7 +253,7 @@
             "name": "",
             "day": 6,
             "skill": "Writing",
-            "minutes": 5
+            "minutes": 10
         }
     ]
 }
